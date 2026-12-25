@@ -26,7 +26,7 @@ export interface Health {
   version: 1;
   mode: "local";
   deploymentId: string;
-  capabilities: ["health"];
+  capabilities: ["health"] | ["health", "interview"];
 }
 
 export function isDeploymentId(value: unknown): value is string {
@@ -38,5 +38,6 @@ export function isLocalHealth(value: unknown): value is Health {
   const health = value as Partial<Health>;
   return health.version === 1 && health.mode === "local" &&
     isDeploymentId(health.deploymentId) && Array.isArray(health.capabilities) &&
-    health.capabilities.length === 1 && health.capabilities[0] === "health";
+    health.capabilities[0] === "health" &&
+    (health.capabilities.length === 1 || (health.capabilities.length === 2 && health.capabilities[1] === "interview"));
 }

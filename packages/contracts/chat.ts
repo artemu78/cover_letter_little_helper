@@ -3,6 +3,7 @@ import type { Selection, Usage } from "./providers.ts";
 export const languages = { auto: "Язык вакансии", ru: "Русский", en: "English", de: "Deutsch",
   fr: "Français", es: "Español", it: "Italiano", pt: "Português", zh: "中文", ja: "日本語" };
 export type Language = keyof typeof languages;
+export const simulatorLanguages = { auto: languages.auto, ru: languages.ru, en: languages.en };
 export interface LanguageChoices {
   interview: Language;
   letter: Language;

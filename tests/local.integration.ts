@@ -253,17 +253,21 @@ test("Chrome resumes a streamed turn with one simulated call", devices, async t 
   await page.getByRole("button", { name: "Проверить подключение" }).click();
   await page.getByLabel("Код сопряжения").fill(device.code);
   await page.getByRole("button", { name: "Подключить устройство" }).click();
-  await page.getByLabel("Описание вакансии").fill("Разработчик");
+  const requirement = "Тестовый навык " + crypto.randomUUID();
+  await page.getByLabel("Описание вакансии").fill(requirement);
   await page.getByRole("button", { name: "Создать чат" }).click();
   await page.getByLabel("Сообщение").fill("Пишу на TypeScript");
+  // Hold the status read so even a fast simulator leaves a pending operation for the next panel.
+  await page.route("**/operations/**", route => route.abort());
+  const sent = page.waitForResponse(response => response.url().endsWith("/turns") && response.ok());
   await page.getByRole("button", { name: "Отправить" }).click();
-  await page.getByText("Готовим ответ…").waitFor();
+  await (await sent).finished();
   await first.browser.close();
   const second = await launch();
   const restored = await second.browser.newPage();
   await restored.goto(second.panelUrl);
   await restored.getByText("Вызовов симулятора: 1").waitFor();
-  const answer = restored.getByText("Какой у вас опыт по требованию «Разработчик»?", { exact: true });
+  const answer = restored.getByText("Какой у вас опыт по требованию «" + requirement + "»?", { exact: true });
   await restored.getByText("Ответ сохранён").waitFor();
   await answer.waitFor();
   assert.equal(await answer.count(), 1);
