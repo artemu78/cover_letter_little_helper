@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import {
-  DynamoDBClient, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, UpdateItemCommand,
+  DynamoDBClient, ScanCommand, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, UpdateItemCommand,
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { launchExtension } from "./browser.ts";
@@ -74,6 +74,9 @@ function services(t: TestContext, response = stream, withProfile = true) {
   });
   const read = (Key: Item) => ({ Item: records.get(Key.name.S!) });
   t.mock.method(DynamoDBClient.prototype, "send", async (command: unknown) => {
+    if (command instanceof ScanCommand) {
+      return { Items: [...records.values()].filter(item => item.name?.S?.startsWith("chat#")) };
+    }
     if (command instanceof GetItemCommand) return read(command.input.Key!);
     if (command instanceof UpdateItemCommand) {
       const device = read(command.input.Key!).Item!;
@@ -395,25 +398,216 @@ test("the API rejects model substitution and keeps usage reported before a strea
   assert.equal(calls.length, 2);
 });
 
+test("authenticated history restores the latest live vacancy without extending its expiry", async t => {
+  const calls = services(t);
+  const api = async (path: string, body?: unknown, auth = headers) => {
+    const result = await handler({ httpMethod: body ? "POST" : "GET", path, headers: auth, body: JSON.stringify(body) });
+    return { status: result.statusCode, data: JSON.parse(result.body) };
+  };
+  const path = "/v1/chats";
+  const vacancy = { site: "hh.ru", vacancyId: "7", title: "Разработчик", employer: "Студия", description: "TypeScript" };
+  assert.equal((await api(path, undefined, { ...headers, Authorization: "" })).status, 401);
+  assert.equal((await api(path, { ...vacancy, vacancyId: "" })).status, 400);
+  const clock = t.mock.method(Date, "now", () => 1700000000000);
+  const first = await api(path, vacancy);
+  assert.equal(first.status, 201);
+  clock.mock.mockImplementation(() => 1700000000001);
+  const second = await api(path, vacancy);
+  assert.notEqual(first.data.id, second.data.id);
+  const history = (await api(path)).data;
+  assert.deepEqual(history.map((chat: { id: string }) => chat.id), [second.data.id, first.data.id]);
+  assert.equal(history[1].expires, first.data.expires);
+  assert.equal((await api(path + "/" + first.data.id)).data.vacancy.description, "TypeScript");
+  clock.mock.mockImplementation(() => first.data.expires);
+  assert.equal((await api(path + "/" + first.data.id)).status, 410);
+  assert.deepEqual((await api(path)).data, [second.data]);
+  assert.equal(calls.length, 0);
+});
+
+test("a retry preserves activity while a new answer moves the chat to the top of history", async t => {
+  const calls = services(t);
+  const clock = t.mock.method(Date, "now", () => 1700000000000);
+  const request = async (path: string, body?: unknown) => {
+    const result = await handler({
+      path, httpMethod: body ? "POST" : "GET", headers: { ...headers, "X-Provider-Key": "rejected-key" },
+      body: JSON.stringify(body),
+    });
+    assert.ok(result.statusCode < 300);
+    return JSON.parse(result.body);
+  };
+  const path = "/v1/chats";
+  const vacancy = { site: "hh.ru", vacancyId: "7", title: "Разработчик", employer: "Студия", description: "TypeScript" };
+  const first = await request(path, vacancy);
+  clock.mock.mockImplementation(() => 1700000000001);
+  const second = await request(path, vacancy);
+  await request("/v1/providers/openai/consent", { approved: true });
+  const detail = path + "/" + first.id;
+  const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт",
+    selection: { provider: "openai", model: "example" } };
+  clock.mock.mockImplementation(() => 1700000000002);
+  await request(detail + "/turns", turn);
+  const saved = await request(detail);
+  assert.equal(saved.expires, first.expires + 2);
+  clock.mock.mockImplementation(() => 1700000000003);
+  await request(detail + "/turns", { ...turn, action: "retry", retryOf: "first", operationId: "retry", expectedRevision: 1 });
+  const history = await request(path);
+  assert.deepEqual(history, [{ ...first, expires: saved.expires }, second]);
+  assert.equal(calls.length, 2);
+});
+
+function panelApi(observe: (path: string, request: import("playwright").Request) => void) {
+  return async (route: import("playwright").Route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/v1/pair") return route.fulfill({ json: { token } });
+    observe(path, request);
+    const result = await handler({
+      httpMethod: request.method(), path, headers: request.headers(), body: request.postData() ?? undefined,
+    });
+    if (path.endsWith("/turns") && result.statusCode === 200) {
+      const events = JSON.parse(result.body) as unknown[];
+      return route.fulfill({
+        contentType: "application/x-ndjson", body: events.map(event => JSON.stringify(event)).join("\n") + "\n",
+      });
+    }
+    return route.fulfill({ status: result.statusCode, contentType: "application/json", body: result.body });
+  };
+}
+
+test("supported vacancies and tab changes restore only the matching answer", async t => {
+  const calls = services(t);
+  const { browser, panelUrl } = await launchExtension(t);
+  const writes: string[] = [];
+  const created: import("../packages/contracts/chat.ts").Vacancy[] = [];
+  await browser.route(endpoint + "/**", panelApi((path, request) => {
+    if (request.method() !== "GET") writes.push(path);
+    if (path === "/v1/chats" && request.method() === "POST") created.push(request.postDataJSON());
+  }));
+  const fixtures = [
+    ["https://hh.ru/vacancy/7", '<h1 data-qa="vacancy-title">Разработчик</h1><a data-qa="vacancy-company-name">Студия</a><div data-qa="vacancy-description">TypeScript</div>'],
+    ["https://www.linkedin.com/jobs/view/7/", '<h1>Engineer</h1><div class="job-details-jobs-unified-top-card__company-name">Acme</div><div id="job-details">React</div>'],
+    ["https://www.zarplata.ru/vacancy/9", '<h1>Тестировщик</h1><a data-qa="vacancy-company-name">Бюро</a><div data-qa="vacancy-description">Python</div>'],
+  ];
+  const tabs = [];
+  const injected = new Set<string>();
+  const extensionOrigin = "chrome-extension://" + new URL(panelUrl).host;
+  for (const [url, html] of fixtures) {
+    await browser.route(url, route => route.fulfill({ contentType: "text/html; charset=utf-8", body: html }));
+    const tab = await browser.newPage();
+    const session = await browser.newCDPSession(tab);
+    session.on("Runtime.executionContextCreated", ({ context }) => {
+      if (context.origin === extensionOrigin) {
+        injected.add(url);
+      }
+    });
+    await session.send("Runtime.enable");
+    await tab.goto(url);
+    tabs.push(tab);
+  }
+  assert.equal(writes.length, 0);
+  assert.equal(injected.size, 0);
+  const panel = await browser.newPage();
+  panel.setDefaultTimeout(4000);
+  await panel.goto(panelUrl);
+  await panel.getByLabel("Идентификатор развёртывания").fill(deploymentId);
+  const click = (name: string) => panel.getByRole("button", { name, exact: true }).click();
+  await click("Проверить подключение");
+  await panel.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await click("Подключить устройство");
+  await panel.getByLabel("Личные инструкции").waitFor();
+  const answer = panel.getByLabel("Сообщение");
+  const start = async (tab: typeof panel) => {
+    await tab.bringToFront();
+    await click("Начать интервью");
+  };
+  await start(tabs[0]);
+  await answer.fill("Черновик 1");
+  await tabs[1].bringToFront();
+  await panel.getByRole("button", { name: "Начать интервью" }).waitFor();
+  assert.equal(writes.length, 1);
+  assert.deepEqual([...injected], [fixtures[0][0]]);
+  await click("Начать интервью");
+  await answer.fill("Черновик 2");
+  await tabs[2].bringToFront();
+  await panel.getByText("Engineer", { exact: true }).waitFor({ state: "hidden" });
+  await click("Начать интервью");
+  await panel.getByText("Тестировщик", { exact: true }).waitFor();
+  await tabs[0].bringToFront();
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "Черновик 1");
+  await tabs[1].bringToFront();
+  await panel.getByText("Engineer", { exact: true }).waitFor();
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "Черновик 2");
+  assert.equal(writes.length, 3);
+  assert.deepEqual(created.map(item => [item.site, item.vacancyId, item.description]), [
+    ["hh.ru", "7", "TypeScript"], ["linkedin.com", "7", "React"], ["zarplata.ru", "9", "Python"],
+  ]);
+  assert.equal(calls.length, 0);
+  await click("Начать новый чат");
+  await panel.getByText("Engineer", { exact: true }).waitFor();
+  await panel.waitForFunction(() => document.querySelector<HTMLTextAreaElement>("#message")?.value === "");
+  await answer.fill("Новый ответ");
+  await click("Отправить");
+  await panel.getByText("Отправляем сообщение…").waitFor();
+  await tabs[0].bringToFront();
+  await panel.getByText("Разработчик", { exact: true }).waitFor();
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "Черновик 1");
+  await tabs[1].bringToFront();
+  await panel.getByText("Получен ответ: Новый ответ", { exact: true }).waitFor();
+  assert.equal(await answer.inputValue(), "");
+  assert.equal(writes.filter(path => path.endsWith("/turns")).length, 1);
+  await panel.getByText("История", { exact: true }).click();
+  const entries = panel.getByRole("button", { name: "Engineer · Acme" });
+  await entries.last().click();
+  assert.equal(await entries.count(), 2);
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "Черновик 2");
+  const unsupported = await browser.newPage();
+  await browser.route("https://example.org/**", route => route.fulfill({ body: "Vacancy" }));
+  await unsupported.goto("https://example.org/");
+  const paste = panel.getByLabel("Описание вакансии");
+  await panel.getByText("Вставьте описание вакансии вручную.").waitFor();
+  await paste.fill("Разработчик");
+  await click("Создать чат");
+  await paste.waitFor({ state: "hidden" });
+  await answer.fill("Первый черновик");
+  await panel.getByText("Вставить вакансию", { exact: true }).click();
+  await paste.fill("Разработчик");
+  await click("Создать чат");
+  await paste.waitFor({ state: "hidden" });
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "");
+  assert.equal(created.length, 6);
+  assert.deepEqual(created[4], created[5]);
+  assert.equal(created[5].site, undefined);
+  await answer.fill("Второй черновик");
+  await tabs[0].bringToFront();
+  await panel.getByText("Студия", { exact: true }).waitFor();
+  await unsupported.bringToFront();
+  await panel.getByText("Работодатель не указан", { exact: true }).waitFor();
+  await panel.locator("#message:enabled").waitFor();
+  assert.equal(await answer.inputValue(), "Второй черновик");
+  const broken = "https://hh.ru/vacancy/99";
+  await browser.route(broken, route => route.fulfill({ body: "Vacancy" }));
+  await unsupported.goto(broken);
+  await click("Начать интервью");
+  await panel.getByText(/Не удалось прочитать вакансию/).waitFor();
+  await paste.waitFor();
+  assert.equal(created.length, 6);
+  assert.equal(writes.filter(path => path.endsWith("/turns")).length, 1);
+});
+
 test("Chrome refuses transfer, accepts manual models, and retries invalid keys across six providers", async t => {
   const calls = services(t);
   const { browser, panelUrl } = await launchExtension(t);
   const turns: string[] = [];
   const second = await launchExtension(t);
-  const intercept = async (route: import("playwright").Route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    const input = request.headers();
-    if (path === "/v1/pair") return route.fulfill({ json: { token } });
+  const intercept = panelApi((path, request) => {
     if (path.endsWith("/turns")) turns.push(path);
-    else if (!path.endsWith("/models")) assert.equal(input["x-provider-key"], undefined);
-    const result = await handler({ httpMethod: request.method(), path, headers: input, body: request.postData() ?? undefined });
-    if (path.endsWith("/turns") && result.statusCode === 200) {
-      const events = JSON.parse(result.body);
-      return route.fulfill({ contentType: "application/x-ndjson", body: events.map((event: unknown) => JSON.stringify(event)).join("\n") + "\n" });
-    }
-    return route.fulfill({ status: result.statusCode, contentType: "application/json", body: result.body });
-  };
+    else if (!path.endsWith("/models")) assert.equal(request.headers()["x-provider-key"], undefined);
+  });
   async function connect(device: typeof second) {
     await device.browser.route(endpoint + "/**", intercept);
     const page = await device.browser.newPage();
@@ -433,6 +627,8 @@ test("Chrome refuses transfer, accepts manual models, and retries invalid keys a
   const model = page.getByLabel("Модель", { exact: true });
   const message = page.getByLabel("Сообщение");
   const save = () => click("Сохранить модель");
+  await page.getByLabel("Описание вакансии").fill("Тестовая вакансия");
+  await click("Создать чат");
   let completed = 0;
   for (const id of Object.keys(targets)) {
     await provider.selectOption(id);
@@ -486,6 +682,8 @@ test("Chrome refuses transfer, accepts manual models, and retries invalid keys a
   await page.getByText("Ответ сохранён").waitFor();
   const last = calls.at(-1)!;
   assert.equal(last.headers.get("authorization"), "Bearer key-routerai");
-  assert.equal((await last.json()).model, "new-routerai");
+  const request = await last.json();
+  assert.equal(request.model, "new-routerai");
+  assert.match(request.messages[0].content, /"description":"Тестовая вакансия"/);
   assert.equal(new Set(turns).size, 1);
 });

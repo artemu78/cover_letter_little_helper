@@ -1,9 +1,9 @@
-import { TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import { ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isSelection, isProviderKey, type Chat, type Event, type Message, type Turn, type Profile } from "@helper/contracts";
+import { isVacancy, type ChatSummary, isSelection, isProviderKey, type Chat, type Event, type Message, type Turn, type Profile } from "@helper/contracts";
 import { hasConsent } from "./consent.ts";
 import { readProfile } from "./profile-store.ts";
 import { complete, ProviderFailure } from "./providers.ts";
@@ -88,7 +88,8 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
   const invalid = { status: 400, data: { error: "invalid" } };
   if (!turn.selection) return providerKey === undefined ? undefined : invalid;
   if (!isProviderKey(providerKey)) return invalid;
-  const prompt = [session.preferences.instructions, turn.text, turn.selection.model, ...chat.messages.map(message => message.text)];
+  const prompt = [session.preferences.instructions, turn.text, turn.selection.model,
+    JSON.stringify(chat.vacancy ?? {}), ...chat.messages.map(message => message.text)];
   if (prompt.some(value => value.includes(providerKey) || /[a-f0-9]{96}/i.test(value))) return invalid;
   if (!await hasConsent(session, turn.selection.provider)) {
     return { status: 403, data: { error: "consentRequired" } };
@@ -103,14 +104,67 @@ async function canStart(chatId: string, chat: Chat, turn: Turn, now: number) {
   return previous.lease <= now || terminal(previous);
 }
 
-function putChat(chatId: string, chat: Chat, revision: number) {
+function summary(id: string, chat: Chat): ChatSummary {
+  const { title, employer, site, vacancyId } = chat.vacancy ?? {
+    title: "Чат", employer: "Работодатель не указан",
+  };
+  return { id, title, employer, site, vacancyId, expires: chat.expires };
+}
+
+export async function history() {
+  const chats: ChatSummary[] = [];
+  let cursor: Record<string, AttributeValue> | undefined;
+  do {
+    const page = await db.send(new ScanCommand({
+      TableName, ConsistentRead: true, ExclusiveStartKey: cursor,
+      FilterExpression: "begins_with(#name, :prefix) AND expires > :now",
+      ProjectionExpression: "#name, summary, expires",
+      ExpressionAttributeNames: { "#name": "name" },
+      ExpressionAttributeValues: { ":prefix": { S: "chat#" }, ":now": { N: String(Date.now()) } },
+    }));
+    for (const item of page.Items ?? []) {
+      const id = item.name.S!.slice(5);
+      const expires = Number(item.expires.N);
+      chats.push(item.summary ? JSON.parse(item.summary.S!) : summary(id, { expires, calls: 0, messages: [], revision: 0 }));
+    }
+    cursor = page.LastEvaluatedKey;
+  } while (cursor);
+  return chats.filter(chat => chat.expires > Date.now()).sort((a, b) => b.expires - a.expires);
+}
+
+export async function createChat(session: Session, body: unknown) {
+  if (!isVacancy(body)) return { status: 400, data: { error: "invalid" } };
+  const id = crypto.randomUUID();
+  const chat: Chat = { vacancy: body, revision: 0, calls: 0, messages: [], expires: Date.now() + 86400000 };
+  await db.send(new TransactWriteItemsCommand({ TransactItems: [
+    { ConditionCheck: session.access }, putChat(id, chat),
+  ] }));
+  return { status: 201, data: summary(id, chat) };
+}
+
+export async function restoreChat(chatId: string) {
+  const result = await db.send(new TransactGetItemsCommand({
+    TransactItems: [{ Get: { TableName, Key: key("chat#" + chatId) } }],
+  }));
+  const snapshot = result.Responses![0].Item?.data.S;
+  if (!snapshot) return missing;
+  const chat: Chat = JSON.parse(snapshot);
+  if (chat.expires <= Date.now()) return { status: 410, data: { error: "expired" } };
+  const latest = chat.latest ?? chat.active;
+  if (!latest) return { status: 200, data: chat };
+  const operation = await readOperation(chatId, latest);
+  return replay(chat, operation, undefined, chatId);
+}
+
+function putChat(chatId: string, chat: Chat, revision?: number) {
   return { Put: {
     TableName, Item: {
-      ...key("chat#" + chatId), data: { S: JSON.stringify(chat) },
+      ...key("chat#" + chatId), summary: { S: JSON.stringify(summary(chatId, chat)) },
+      data: { S: JSON.stringify(chat) },
       revision: { N: String(chat.revision) }, expires: { N: String(chat.expires) },
     },
-    ConditionExpression: revision ? "revision = :revision AND expires > :now" : "attribute_not_exists(revision)",
-    ExpressionAttributeValues: revision ? { ":revision": { N: String(revision) }, ":now": { N: String(Date.now()) } } : undefined,
+    ConditionExpression: revision !== undefined ? "revision = :revision AND expires > :now" : "attribute_not_exists(revision)",
+    ExpressionAttributeValues: revision !== undefined ? { ":revision": { N: String(revision) }, ":now": { N: String(Date.now()) } } : undefined,
   } };
 }
 
@@ -122,17 +176,19 @@ function operationItem(chatId: string, op: Operation) {
 }
 
 async function startOperation(session: Session, chatId: string, chat: Chat, turn: Turn, attempt: string, now: number) {
+  const revision = chat.expires ? turn.expectedRevision : undefined;
   if (turn.action === "answer") chat.messages.push({ role: "applicant", text: turn.text });
   chat.revision++;
   chat.active = turn.operationId;
-  chat.expires = now + 86400000;
+  chat.latest = turn.operationId;
+  if (turn.action === "answer") chat.expires = now + 86400000;
   chat.calls++;
   const op: Operation = {
     turn, attempt, lease: now + 15000,
     events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
   };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, putChat(chatId, chat, turn.expectedRevision),
+    { ConditionCheck: session.access }, putChat(chatId, chat, revision),
     { Put: {
       TableName, Item: operationItem(chatId, op), ConditionExpression: "attribute_not_exists(#key)",
       ExpressionAttributeNames: { "#key": "name" },
@@ -161,7 +217,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   }
 
   const instructions = profile ? interviewPrompt + "\n" + JSON.stringify({
-    instructions: session.preferences.instructions, facts: profile.facts, stories: profile.stories,
+    vacancy: chat.vacancy, instructions: session.preferences.instructions, facts: profile.facts, stories: profile.stories,
   }) : "";
   const generate = (messages: Message[]) => turn.selection
     ? complete(turn.selection, providerKey!, messages, instructions, emit)

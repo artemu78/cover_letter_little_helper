@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { chatsPath, endpoint, operationPath, type Event, type Status, type Turn } from "@helper/contracts";
+import { chatsPath, endpoint, operationPath, type Event, type Status, type Turn, type Chat, type ChatSummary } from "@helper/contracts";
 import { savedModel, verify } from "./connection.ts";
 
 const failures = {
@@ -9,29 +9,31 @@ const failures = {
   incomplete: "Провайдер не завершил ответ.",
 };
 
-interface Pointer {
-  chatId: string;
-  operationId: string;
-  previousId?: string;
-}
-
 function completionMessage(event: Event) {
   if (event.type === "done") return "Ответ сохранён";
   if (event.failure) return failures[event.failure];
   return "Не удалось подтвердить завершение запроса.";
 }
 
-export function Conversation({ id, token }: { id: string; token: string }) {
-  const key = endpoint + "/" + id + "/conversation";
-  const [status, setStatus] = useState<Status>();
+interface Draft {
+  text: string;
+  operationId?: string;
+}
+
+export function Conversation({ id, token, chat, windowId, onActivity, onExpired }: {
+  id: string; token: string; chat: ChatSummary; windowId: number;
+  onActivity: (expires: number) => void; onExpired: () => void;
+}) {
+  const chatId = chat.id;
+  const key = endpoint + "/" + id + "/conversation/" + windowId + "/" + chatId;
+  const [status, setStatus] = useState<Chat | Status>();
   const [text, setText] = useState("");
   const [progress, setProgress] = useState("");
   const [busy, setBusy] = useState(true);
   const running = useRef(false);
   const [failed, setFailed] = useState(false);
-  const [expired, setExpired] = useState(false);
   const [partial, setPartial] = useState("");
-  const [controller] = useState(() => new AbortController());
+  const mounted = useRef(false);
 
   async function request(path: string, turn?: Turn, apiKey?: string) {
     await verify(id);
@@ -43,12 +45,12 @@ export function Conversation({ id, token }: { id: string; token: string }) {
       },
       credentials: "omit", redirect: "error", cache: "no-store",
       body: turn && JSON.stringify(turn),
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+      signal: AbortSignal.timeout(20000),
     });
     if (response.status === 401) throw new Error("Доступ отклонён. Проверьте подключение.");
     if (response.status === 409) throw new Error("Чат изменился. Проверьте подключение.");
     if (response.status === 410) {
-      setExpired(true);
+      if (mounted.current) onExpired();
       throw new Error("Срок хранения чата истёк.");
     }
     if (response.status === 404) return response;
@@ -56,28 +58,44 @@ export function Conversation({ id, token }: { id: string; token: string }) {
     return response;
   }
 
-  async function recover(pointer: Pointer) {
-    const { chatId, operationId } = pointer;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const response = await request(operationPath(chatId, operationId));
+  async function clearPending(operationId: string, unsent?: string) {
+    await navigator.locks.request(key, async () => {
+      const current = (await chrome.storage.session.get(key))[key] as Draft | undefined;
+      if (current?.operationId !== operationId) return;
+      if (unsent) await chrome.storage.session.set({ [key]: { text: unsent } });
+      else await chrome.storage.session.remove(key);
+    });
+  }
+
+  async function recover(draft?: Draft) {
+    let operationId = draft?.operationId;
+    for (let attempt = 0; attempt < 20 && mounted.current; attempt++) {
+      const path = operationId ? operationPath(chatId, operationId) : chatsPath + chatId;
+      const response = await request(path);
+      if (!mounted.current) return;
       if (response.status === 404) {
-        if (attempt < 2) {
+        if (operationId && attempt < 2) {
           await new Promise(resolve => setTimeout(resolve, 750));
           continue;
         }
-        await navigator.locks.request(key, async () => {
-          const current = (await chrome.storage.local.get(key))[key] as Pointer;
-          if (current?.operationId !== operationId) return;
-          if (pointer.previousId) {
-            await chrome.storage.local.set({ [key]: { chatId, operationId: pointer.previousId } });
-          } else await chrome.storage.local.remove(key);
-        });
-        setProgress("Операция не найдена. Проверьте статус перед отправкой.");
-        setFailed(true);
+        if (operationId) {
+          await clearPending(operationId, draft?.text);
+          return recover();
+        }
+        throw new Error("Чат не найден.");
+      }
+      const saved = await response.json() as Chat | Status;
+      if (mounted.current) onActivity(saved.expires);
+      if (!("events" in saved)) {
+        setStatus(saved);
+        setProgress("");
         return;
       }
-      const saved = await response.json() as Status;
-      setText("");
+      if (operationId) {
+        setText("");
+        await clearPending(operationId);
+        operationId = undefined;
+      }
       setStatus(saved);
       setPartial("");
       const last = saved.events.at(-1)!;
@@ -98,22 +116,19 @@ export function Conversation({ id, token }: { id: string; token: string }) {
     setBusy(true);
     setFailed(false);
     try {
-      const previous = (await chrome.storage.local.get(key))[key] as Pointer | undefined;
       if (!turn) {
-        if (previous) await recover(previous);
-        else setProgress("");
+        const draft = (await chrome.storage.session.get(key))[key] as Draft | undefined;
+        setText(draft?.text ?? "");
+        await recover(draft);
         return;
       }
-      const chatId = previous?.chatId ?? crypto.randomUUID();
       const selected = await savedModel(id);
       if (selected) turn.selection = { provider: selected.provider, model: selected.model };
-      const pointer = { chatId, operationId: turn.operationId, previousId: previous?.operationId };
+      const pending = { text: turn.text, operationId: turn.operationId };
       await navigator.locks.request(key, async () => {
-        const current = (await chrome.storage.local.get(key))[key] as Pointer | undefined;
-        if (current?.operationId !== status?.turn.operationId) {
-          throw new Error("Чат изменился. Проверьте статус.");
-        }
-        await chrome.storage.local.set({ [key]: pointer });
+        const previous = (await chrome.storage.session.get(key))[key] as Draft | undefined;
+        if (previous?.operationId) throw new Error("Проверьте статус отправленного сообщения.");
+        await chrome.storage.session.set({ [key]: pending });
       });
       setPartial("");
       setProgress("Отправляем сообщение…");
@@ -141,7 +156,7 @@ export function Conversation({ id, token }: { id: string; token: string }) {
         // A lost response can still represent a committed turn.
         setProgress("Проверяем статус…");
       }
-      await recover(pointer);
+      if (mounted.current) await recover(pending);
     } catch (error) {
       setFailed(true);
       setProgress(error instanceof Error ? error.message : "Не удалось проверить статус.");
@@ -152,20 +167,14 @@ export function Conversation({ id, token }: { id: string; token: string }) {
   }
 
   useEffect(() => {
+    mounted.current = true;
     void run();
-    return () => controller.abort();
+    return () => { mounted.current = false; };
   }, []);
 
   function actions() {
-    if (expired) return <button type="button" onClick={async () => {
-      await chrome.storage.local.remove(key);
-      setStatus(undefined);
-      setExpired(false);
-      setFailed(false);
-      setProgress("");
-    }}>Начать новый чат</button>;
     if (failed) return <button type="button" onClick={() => void run()}>Проверить статус</button>;
-    if (status?.events.at(-1)?.type === "error") {
+    if (status && "events" in status && status.events.at(-1)?.type === "error") {
       return <button type="button" disabled={busy} onClick={() => void run({
         action: "retry", operationId: crypto.randomUUID(), expectedRevision: status.revision,
         retryOf: status.turn.operationId, text: status.turn.text,
@@ -177,19 +186,24 @@ export function Conversation({ id, token }: { id: string; token: string }) {
     }}>
       <label htmlFor="message">Сообщение</label>
       <textarea id="message" value={text} maxLength={2000} disabled={busy} required
-        onChange={event => setText(event.target.value)} />
+        onChange={event => {
+          const value = event.target.value;
+          setText(value);
+          void navigator.locks.request(key, () => chrome.storage.session.set({ [key]: { text: value } }));
+        }} />
       <button type="submit" disabled={busy || !text.trim()}>Отправить</button>
     </form>;
   }
 
   return <section>
-    <h2>Чат</h2>
+    <h2>{chat.title}</h2>
+    <p>{chat.employer}</p>
     {status?.messages.map((message, index) => <p key={index} className={message.role}>{message.text}</p>)}
     {partial && <p className="assistant">{partial}</p>}
     <output>{progress}</output>
     {status?.usage ? <small>Токены · вход {status.usage.input ?? "—"} · выход {status.usage.output ?? "—"} · из кэша {status.usage.cached ?? "—"}
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
-      status && <small>Вызовов симулятора: {status.calls}</small>}
+      status && status.calls > 0 && <small>Вызовов симулятора: {status.calls}</small>}
     {actions()}
   </section>;
 }

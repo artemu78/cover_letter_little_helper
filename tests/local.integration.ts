@@ -172,6 +172,27 @@ test("Chrome checks the saved deployment over TLS without fallback", async (t) =
   await page.getByText(unavailable ? /Сервер недоступен/ : /Подключено/).waitFor();
   assert.deepEqual(urls, [endpoint + healthPath]);
 });
+test("live vacancy history is shared by authenticated devices", devices, async t => {
+  const device = owner("pair", "History");
+  t.after(() => owner("revoke", device.deviceId));
+  const { token } = (await api("POST", "pair", { code: device.code })).data as { token: string };
+  const vacancy = { site: "hh.ru", vacancyId: "777", title: "Разработчик", employer: "Студия", description: "TypeScript" };
+  const created = await api("POST", "chats", vacancy, token);
+  assert.equal(created.status, 201);
+  const chat = created.data as import("../packages/contracts/chat.ts").ChatSummary;
+  const path = "chats/" + chat.id;
+  assert.equal((await api("GET", path)).status, 401);
+  const restored = await api("GET", path, undefined, token);
+  assert.equal(restored.status, 200);
+  assert.deepEqual((restored.data as import("../packages/contracts/chat.ts").Chat).vacancy, vacancy);
+  const other = owner("pair", "Second device");
+  t.after(() => owner("revoke", other.deviceId));
+  const paired = (await api("POST", "pair", { code: other.code })).data as { token: string };
+  const history = await api("GET", "chats", undefined, paired.token);
+  assert.equal(history.status, 200);
+  assert.deepEqual((history.data as unknown[]).find(item => (item as { id: string }).id === chat.id), chat);
+});
+
 test("a disconnected turn commits once and rejects changed input and stale revisions", devices, async t => {
   const device = owner("pair", "Conversation");
   t.after(() => owner("revoke", device.deviceId));
@@ -232,6 +253,8 @@ test("Chrome resumes a streamed turn with one simulated call", devices, async t 
   await page.getByRole("button", { name: "Проверить подключение" }).click();
   await page.getByLabel("Код сопряжения").fill(device.code);
   await page.getByRole("button", { name: "Подключить устройство" }).click();
+  await page.getByLabel("Описание вакансии").fill("Разработчик");
+  await page.getByRole("button", { name: "Создать чат" }).click();
   await page.getByLabel("Сообщение").fill("Пишу на TypeScript");
   await page.getByRole("button", { name: "Отправить" }).click();
   await page.getByText("Готовим ответ…").waitFor();

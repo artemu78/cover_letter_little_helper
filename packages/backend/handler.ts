@@ -1,8 +1,8 @@
 import { db, deploymentId } from "./database.ts";
 import { authorize, redeem } from "./devices.ts";
-import { conversation } from "./conversation.ts";
+import { conversation, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
-import { chatRoute, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { chatRoute, chatDetail, chatCollection, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
 import { consentKey, hasConsent } from "./consent.ts";
 import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
@@ -49,11 +49,22 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   }
   const route = chatRoute.exec(event.path);
   const providerRequest = providerRoute.exec(event.path);
-  if (!route && !providerRequest && event.path !== applicantPath && !profilePaths.includes(event.path)) {
+  const detail = chatDetail.exec(event.path);
+  if (!detail && event.path !== chatCollection && !route && !providerRequest &&
+      event.path !== applicantPath && !profilePaths.includes(event.path)) {
     return reply(404, { error: "unknown" });
   }
   const session = await authorize(id, authorization);
   if (!session) return unauthorized();
+  if (event.path === chatCollection && event.httpMethod === "GET") return reply(200, await history());
+  if (event.path === chatCollection && event.httpMethod === "POST") {
+    const result = await createChat(session, body);
+    return reply(result.status, result.data);
+  }
+  if (detail && event.httpMethod === "GET") {
+    const result = await restoreChat(detail[1]);
+    return reply(result.status, result.data);
+  }
   if (profilePaths.includes(event.path)) {
     const result = await profileRequest(session, event.httpMethod, event.path, body, event.headers["x-provider-key"]);
     return reply(result.status, result.data);

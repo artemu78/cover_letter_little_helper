@@ -31,6 +31,11 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
       if (redirect) return route.fulfill({ status: 307, headers: { location: endpoint + "/redirect" } });
       return route.fulfill({ json: { token } });
     }
+    if (path === "/v1/chats") {
+      const chat = { id: "one", title: "Тест", employer: "Компания", expires: Date.now() + 86400000 };
+      return route.fulfill({ json: request.method() === "GET" ? [chat] : chat });
+    }
+    if (path === "/v1/chats/one" && !turns.length) return route.fulfill({ json: { revision: 0, messages: [] } });
     if (path.startsWith("/v1/chats/")) {
       const chatId = path.split("/")[3];
       if (request.method() === "POST") turns.push(request.postDataJSON());
@@ -76,6 +81,8 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   await instructions.fill("С примерами");
   await page.getByRole("button", { name: "Сохранить" }).click();
   await page.getByText("Сохранено").waitFor();
+  await page.getByLabel("Описание вакансии").fill("Тест");
+  await page.getByRole("button", { name: "Создать чат" }).click();
   await page.getByLabel("Сообщение").fill("Опыт разработки");
   const send = page.getByRole("button", { name: "Отправить" });
   await send.evaluate(element => {
@@ -132,6 +139,7 @@ test("a draft cannot use a replacement token from another Chrome panel", async t
       return route.fulfill({ status: 401, json: { error: "unauthorized" } });
     }
     if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
+    if (path === "/v1/chats") return route.fulfill({ json: [] });
     if (request.method() === "PATCH") writes++;
     return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
   });
