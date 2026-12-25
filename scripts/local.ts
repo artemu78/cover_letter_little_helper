@@ -1,0 +1,102 @@
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:https";
+import { setTimeout as delay } from "node:timers/promises";
+import { endpoint, healthPath, isLocalHealth } from "../packages/contracts/health.ts";
+
+const address = new URL(endpoint);
+let ready = false;
+const server = createServer({
+  key: readFileSync(".local/key.pem"),
+  cert: readFileSync(".local/cert.pem"),
+  minVersion: "TLSv1.2",
+}, async (request, response) => {
+  if (request.method !== "GET" || request.url !== healthPath || request.headers.host !== address.host) {
+    response.writeHead(404).end();
+    return;
+  }
+  if (!ready) {
+    response.writeHead(503).end();
+    return;
+  }
+  try {
+    const health = await check();
+    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    response.end(JSON.stringify(health));
+  } catch {
+    response.writeHead(503).end();
+  }
+});
+
+async function check() {
+  const response = await fetch("http://127.0.0.1:3300" + healthPath, {
+    redirect: "error", signal: AbortSignal.timeout(12000),
+  });
+  const body: unknown = await response.json();
+  if (!response.ok || !isLocalHealth(body)) throw new Error("Invalid health response");
+  return body;
+}
+
+const env = {
+  PATH: process.env.PATH,
+  HOME: process.env.HOME,
+  DOCKER_HOST: process.env.DOCKER_HOST,
+  AWS_ACCESS_KEY_ID: "local",
+  AWS_SECRET_ACCESS_KEY: "local",
+  AWS_DEFAULT_REGION: "us-east-1",
+  AWS_CONFIG_FILE: "/dev/null",
+  AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+  AWS_EC2_METADATA_DISABLED: "true",
+  SAM_CLI_TELEMETRY: "0",
+  NO_PROXY: "127.0.0.1,localhost,dynamodb",
+};
+
+function compose(action: "up" | "down") {
+  const args = action === "up" ? ["up", "-d"] : ["down"];
+  execFileSync("docker", ["compose", "-f", "infra/compose.yaml", ...args], { env, stdio: "inherit" });
+}
+
+// Reserve the only public port before touching the shared Docker project.
+server.listen(Number(address.port), address.hostname);
+await once(server, "listening");
+compose("up");
+const sam = spawn("sam", [
+  "local", "start-api", "--template", "infra/template.yaml",
+  "--host", "127.0.0.1", "--port", "3300", "--container-host", "127.0.0.1",
+  "--docker-network", "cover-letter-local", "--skip-pull-image",
+  "--parameter-overrides", "Architecture=" + (process.arch === "arm64" ? "arm64" : "x86_64"),
+], { env, stdio: "inherit" });
+const stopped = once(sam, "exit");
+let stopping = false;
+const stop = () => {
+  stopping = true;
+  sam.kill("SIGTERM");
+};
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);
+
+try {
+  for (let attempt = 0; !stopping; attempt++) {
+    if (sam.exitCode !== null || sam.signalCode) throw new Error("SAM stopped");
+    try {
+      const health = await check();
+      ready = true;
+      console.log(endpoint, "Идентификатор развёртывания", health.deploymentId);
+      break;
+    } catch (error) {
+      if (attempt >= 30) throw error;
+      await delay(1000);
+    }
+  }
+  await stopped;
+  if (!stopping) throw new Error("SAM stopped unexpectedly");
+} finally {
+  server.close();
+  stop();
+  try {
+    await stopped;
+  } finally {
+    compose("down");
+  }
+}

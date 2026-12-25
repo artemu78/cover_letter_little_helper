@@ -1,0 +1,10 @@
+{
+  "name": "@helper/extension",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@helper/contracts": "0.0.1",
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.local/
+.aws-sam/
+.DS_Store
+*.pem
+*.key
+.env*
