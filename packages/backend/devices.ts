@@ -21,7 +21,7 @@ export async function manageDevice(deploymentId: string, command: DeviceCommand)
   if (command.action === "revoke") {
     await db.send(new UpdateItemCommand({
       ...device,
-      UpdateExpression: "SET generation = :generation REMOVE codeHash, expiresAt, tokenHash",
+      UpdateExpression: "SET generation = :generation REMOVE codeHash, expiresAt, tokenHash, reviewKey",
       ExpressionAttributeValues: values,
     }));
     return { deviceId };
@@ -32,7 +32,7 @@ export async function manageDevice(deploymentId: string, command: DeviceCommand)
     ...device,
     ConditionExpression: creating ? "attribute_not_exists(#name)" : device.ConditionExpression,
     UpdateExpression: "SET deploymentId = :id, generation = :generation, codeHash = :code, expiresAt = :expiry" +
-      (creating ? ", deviceLabel = :label" : "") + " REMOVE tokenHash",
+      (creating ? ", deviceLabel = :label" : "") + " REMOVE tokenHash, reviewKey",
     ExpressionAttributeNames: creating ? { "#name": "name" } : undefined,
     ExpressionAttributeValues: {
       ...values, ":code": verifier(code), ":expiry": { N: String(expiresAt) },
@@ -76,6 +76,7 @@ export async function authorize(deploymentId: string, authorization: string | un
   const preferences = result.Responses?.[1]?.Item;
   return {
     deploymentId,
+    reviewKey: record.reviewKey?.S,
     applicant,
     preferences: { version: Number(preferences?.revision?.N ?? 0), instructions: preferences?.instructions?.S ?? "" },
     access: {
@@ -86,4 +87,19 @@ export async function authorize(deploymentId: string, authorization: string | un
       },
     },
   };
+}
+
+// Existing devices acquire a server-only key on their first preview.
+// Concurrent previews must sign with the same persisted key.
+export async function previewKey(session: NonNullable<Awaited<ReturnType<typeof authorize>>>) {
+  if (session.reviewKey) return session.reviewKey;
+  const result = await db.send(new UpdateItemCommand({
+    ...session.access,
+    UpdateExpression: "SET reviewKey = if_not_exists(reviewKey, :key)",
+    ExpressionAttributeValues: { ...session.access.ExpressionAttributeValues, ":key": { S: secret() } },
+    ReturnValues: "UPDATED_NEW",
+  }));
+  const key = result.Attributes?.reviewKey?.S;
+  if (!key) throw new Error("Missing preview signing key");
+  return key;
 }

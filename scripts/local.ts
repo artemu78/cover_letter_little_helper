@@ -5,6 +5,7 @@ import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
 import { chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
@@ -15,6 +16,11 @@ const routes = new Map([
   ["POST " + pairPath, pairPath],
   ["GET " + applicantPath, applicantPath],
   ["PATCH " + applicantPath, applicantPath],
+  ["GET " + profilePath, profilePath],
+  ["PATCH " + profilePath, profilePath],
+  ["GET " + exportPath, exportPath],
+  ["POST " + previewPath, previewPath],
+  ["POST " + approvePath, approvePath],
 ]);
 
 function samPath(method: string, url: string) {
@@ -30,9 +36,10 @@ function samPath(method: string, url: string) {
 async function forward(request: IncomingMessage, response: ServerResponse, path: string) {
   const chunks: Buffer[] = [];
   let size = 0;
+  const limit = path === previewPath || path === approvePath || path === profilePath ? 2_000_000 : 16384;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 16384) {
+    if (size > limit) {
       response.writeHead(413).end();
       return;
     }
@@ -51,7 +58,7 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
     method: request.method,
     headers: {
       ...headers,
-      ...(request.method === "POST" && (chatRoute.test(path) || path.endsWith("/models")) &&
+      ...(request.method === "POST" && (chatRoute.test(path) || path.endsWith("/models") || path === previewPath) &&
         request.headers["x-provider-key"] && { "X-Provider-Key": request.headers["x-provider-key"].toString() }),
     },
     body: request.method === "GET" ? undefined : body,

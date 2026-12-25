@@ -1,13 +1,17 @@
 import { TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
-import { isSelection, isProviderKey, type Chat, type Event, type Message, type Turn } from "@helper/contracts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { isSelection, isProviderKey, type Chat, type Event, type Message, type Turn, type Profile } from "@helper/contracts";
 import { hasConsent } from "./consent.ts";
+import { readProfile } from "./profile-store.ts";
 import { complete, ProviderFailure } from "./providers.ts";
 import { db, TableName } from "./database.ts";
 import type { authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
+const interviewPrompt = readFileSync(join(import.meta.dirname, "interview.md"), "utf8");
 type Update = Omit<Event, "chatId" | "operationId" | "sequence">;
 interface Operation {
   turn: Turn;
@@ -137,7 +141,7 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
   return op;
 }
 
-async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, providerKey?: string) {
+async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, profile?: Profile, providerKey?: string) {
   const { turn } = op;
   async function emit(update: Update) {
     const sequence = op.events.length;
@@ -156,8 +160,11 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     op.events = next.events;
   }
 
+  const instructions = profile ? interviewPrompt + "\n" + JSON.stringify({
+    instructions: session.preferences.instructions, facts: profile.facts, stories: profile.stories,
+  }) : "";
   const generate = (messages: Message[]) => turn.selection
-    ? complete(turn.selection, providerKey!, messages, session.preferences.instructions, emit)
+    ? complete(turn.selection, providerKey!, messages, instructions, emit)
     : simulate(messages, emit);
   let failure: Update | undefined;
   try {
@@ -194,9 +201,14 @@ export async function conversation(session: Session, chatId: string, operationId
 
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
+  const profile = turn.selection ? await readProfile(session) : undefined;
+  if (profile && !profile.version) return { status: 403, data: { error: "profileRequired" } };
+  if (profile && providerKey && JSON.stringify(profile).includes(providerKey)) {
+    return { status: 400, data: { error: "invalid" } };
+  }
   if (!await canStart(chatId, chat, turn, now)) return conflict;
   const op = await startOperation(session, chatId, chat, turn, attempt, now);
-  return runOperation(session, chatId, chat, op, providerKey);
+  return runOperation(session, chatId, chat, op, profile, providerKey);
 }
 
 async function readOperation(chatId: string, id: string): Promise<Operation> {

@@ -48,6 +48,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
         messages: [{ role: "applicant", text: turn.text }],
       } });
     }
+    if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
     assert.equal(path, "/v1/applicant");
     assert.equal(headers.authorization, "Bearer " + token);
     if (revoked) return route.fulfill({ status: 401, json: { error: "unauthorized" } });
@@ -130,6 +131,7 @@ test("a draft cannot use a replacement token from another Chrome panel", async t
     if (request.headers().authorization !== "Bearer " + token) {
       return route.fulfill({ status: 401, json: { error: "unauthorized" } });
     }
+    if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
     if (request.method() === "PATCH") writes++;
     return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
   });
