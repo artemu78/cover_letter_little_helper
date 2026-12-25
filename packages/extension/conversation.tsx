@@ -24,11 +24,11 @@ interface Draft {
   retry?: boolean;
 }
 
-export function Conversation({ id, token, chat, windowId, onActivity, onExpired, simulated }: {
+export function Conversation({ id, token, chat, windowId, onActivity, onExpired, simulated }: Readonly<{
   id: string; token: string; chat: ChatSummary; windowId: number;
   simulated: boolean;
   onActivity: (expires: number) => void; onExpired: () => void;
-}) {
+}>) {
   const chatId = chat.id;
   const key = endpoint + "/" + id + "/conversation/" + windowId + "/" + chatId;
   const [status, setStatus] = useState<Chat | Status>();

@@ -38,13 +38,13 @@ interface NavigationProps {
   simulated: boolean;
 }
 
-export function Navigation(props: NavigationProps) {
+export function Navigation(props: Readonly<NavigationProps>) {
   const tab = useActiveTab();
   if (!tab) return null;
   return <VacancyChat key={tab.id + "/" + tab.url} tab={tab} {...props} />;
 }
 
-function VacancyChat({ tab, id, token, ready, simulated }: NavigationProps & { tab: chrome.tabs.Tab }) {
+function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationProps & { tab: chrome.tabs.Tab }>) {
   const identity = identify(tab.url);
   const [history, setHistory] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<ChatSummary>();

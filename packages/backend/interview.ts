@@ -47,7 +47,7 @@ function parseReply(raw: string, state: Interview, profile: Profile): Reply | un
 function clarify(requirement: string, profile: Profile, answer: string, english: boolean): Reply {
   const roles = profile.facts.filter(fact => fact.confirmed && fact.kind === "role");
   const visible = roles.filter(fact => fact.disclosure === "Public").map(fact => fact.value).join(" / ");
-  const work = answer.replace(/[?？.!]+$/g, "");
+  const work = answer.replace(/[?？.!]$/, "");
   const topic = requirement.replace(/[?？]/g, "");
   const rephrased = /^(мы|we)\s/i.test(work) && !disclosesFact(work, profile) ? work + ". " : "";
   const context = visible ? visible + ". " : "";
@@ -89,8 +89,8 @@ function nextState(previous: Interview | undefined, answer: string): Interview {
   const state: Interview = { skipped: [...(previous?.skipped ?? [])], answered: [...(previous?.answered ?? [])] };
   const current = previous?.current;
   if (!current) return state;
-  const gap = /^(нет опыта|не работал[а]?|no experience|нет|no)[.!]?$/i.test(answer) ||
-    /^(нет,|no,).*?(не работал[а]?|never worked|no experience)/i.test(answer);
+  const gap = /^(нет опыта|не работала?|no experience|нет|no)[.!]?$/i.test(answer) ||
+    /^(нет,|no,).*?(не работала?|never worked|no experience)/i.test(answer);
   if (answer === "Пропустить") state.skipped.push(current);
   else if (previous.assumption && /^(нет|no)[.!]?$/i.test(answer)) state.current = current;
   else if (gap || (previous.assumption && /^(да|yes)[.!]?$/i.test(answer))) state.answered.push(current);
