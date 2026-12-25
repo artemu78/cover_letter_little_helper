@@ -263,7 +263,7 @@ test("Chrome resumes a streamed turn with one simulated call", devices, async t 
   const restored = await second.browser.newPage();
   await restored.goto(second.panelUrl);
   await restored.getByText("Вызовов симулятора: 1").waitFor();
-  const answer = restored.getByText("Получен ответ: Пишу на TypeScript", { exact: true });
+  const answer = restored.getByText("Какой у вас опыт по требованию «Разработчик»?", { exact: true });
   await restored.getByText("Ответ сохранён").waitFor();
   await answer.waitFor();
   assert.equal(await answer.count(), 1);

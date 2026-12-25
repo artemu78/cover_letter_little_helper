@@ -82,6 +82,8 @@ Each active user is expected to process 10–20 vacancies per job-search day. As
 
 Stream the agent’s reply as it arrives. Show brief Russian progress messages for the operation currently underway, such as «Анализирую вакансию» or «Обновляю профиль».
 
+For a structured interview turn, show progress while the provider responds. Validate the complete question before displaying it or saving it to chat history.
+
 ## Concurrent interviews
 
 Switching tabs keeps generation running in the original vacancy chat. The applicant can start generation for another vacancy while the first is in progress. Each result is saved to the chat that requested it.

@@ -1,6 +1,22 @@
 import type { Selection, Usage } from "./providers.ts";
 
+export const languages = { auto: "Язык вакансии", ru: "Русский", en: "English", de: "Deutsch",
+  fr: "Français", es: "Español", it: "Italiano", pt: "Português", zh: "中文", ja: "日本語" };
+export type Language = keyof typeof languages;
+export interface LanguageChoices {
+  interview: Language;
+  letter: Language;
+}
+
+export interface Interview {
+  skipped: string[];
+  answered: string[];
+  current?: string;
+  assumption?: string;
+}
+
 export interface Turn {
+  languages?: LanguageChoices;
   selection?: Selection;
   operationId: string;
   expectedRevision: number;
@@ -40,6 +56,8 @@ export function isVacancy(input: unknown): input is Vacancy {
 }
 
 export interface Chat {
+  interview?: Interview;
+  languages?: LanguageChoices;
   vacancy?: Vacancy;
   latest?: string;
   usage?: Usage & { incomplete: (keyof Usage)[] };

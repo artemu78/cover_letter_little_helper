@@ -40,3 +40,6 @@ summary { cursor: pointer; }
 .navigation details button[aria-current="true"] { background: #d7eee6; color: #172f2c; }
 .navigation h2 { margin: 0; }
 .navigation section p { margin: 6px 0; }
+.languages, .decisions { display: flex; flex-wrap: wrap; gap: 8px; }
+.languages label, .decisions button { flex: 1 1 140px; min-width: 0; }
+.languages select { display: block; width: 100%; margin-top: 4px; }

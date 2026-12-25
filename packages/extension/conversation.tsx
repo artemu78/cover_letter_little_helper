@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { chatsPath, endpoint, operationPath, type Event, type Status, type Turn, type Chat, type ChatSummary } from "@helper/contracts";
+import {
+  chatsPath, endpoint, operationPath, languages, type Language, type LanguageChoices,
+  type Event, type Status, type Turn, type Chat, type ChatSummary,
+} from "@helper/contracts";
 import { savedModel, verify } from "./connection.ts";
 
 const failures = {
@@ -21,13 +24,15 @@ interface Draft {
   retry?: boolean;
 }
 
-export function Conversation({ id, token, chat, windowId, onActivity, onExpired }: {
+export function Conversation({ id, token, chat, windowId, onActivity, onExpired, simulated }: {
   id: string; token: string; chat: ChatSummary; windowId: number;
+  simulated: boolean;
   onActivity: (expires: number) => void; onExpired: () => void;
 }) {
   const chatId = chat.id;
   const key = endpoint + "/" + id + "/conversation/" + windowId + "/" + chatId;
   const [status, setStatus] = useState<Chat | Status>();
+  const [choices, setChoices] = useState<LanguageChoices>({ interview: "auto", letter: "auto" });
   const [text, setText] = useState("");
   const [progress, setProgress] = useState("");
   const [busy, setBusy] = useState(true);
@@ -90,6 +95,8 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
       const saved = await readStatus(operationId);
       if (!mounted.current) return;
       onActivity(saved.expires);
+      const submitted = "turn" in saved ? saved.turn.languages : undefined;
+      setChoices(submitted ?? saved.languages ?? { interview: "auto", letter: "auto" });
       if (!("events" in saved)) {
         setStatus(saved);
         setProgress("");
@@ -126,6 +133,7 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
         await recover(draft);
         return;
       }
+      turn.languages = choices;
       const selected = await savedModel(id);
       if (selected) turn.selection = { provider: selected.provider, model: selected.model };
       await verify(id);
@@ -186,6 +194,21 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
     return () => { mounted.current = false; };
   }, []);
 
+  function answer(value: string) {
+    void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0, text: value });
+  }
+
+  function language(field: keyof LanguageChoices, label: string) {
+    const options = simulated && field === "interview"
+      ? { auto: languages.auto, ru: languages.ru, en: languages.en } : languages;
+    return <label>{label}
+      <select value={choices[field]} disabled={busy} onChange={event =>
+        setChoices({ ...choices, [field]: event.target.value as Language })}>
+        {Object.entries(options).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+      </select>
+    </label>;
+  }
+
   function actions() {
     if (failed) return <button type="button" onClick={() => void run()}>Проверить статус</button>;
     if (status && "events" in status && status.events.at(-1)?.type === "error") {
@@ -196,8 +219,14 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
     }
     return <form onSubmit={event => {
       event.preventDefault();
-      void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0, text });
+      answer(text);
     }}>
+      {!status?.messages.length && <button type="button" disabled={busy || !!text.trim()}
+        onClick={() => answer("Начать интервью")}>Начать интервью</button>}
+      {status?.interview?.assumption && <div className="decisions">
+        <button type="button" disabled={busy || !!text.trim()} onClick={() => answer("Да")}>Подтвердить</button>
+        <button type="button" disabled={busy || !!text.trim()} onClick={() => answer("Нет")}>Не подтверждаю</button>
+      </div>}
       <label htmlFor="message">Сообщение</label>
       <textarea id="message" value={text} maxLength={2000} disabled={busy} required
         onChange={event => {
@@ -206,12 +235,18 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
           void navigator.locks.request(key, () => chrome.storage.session.set({ [key]: { text: value } }));
         }} />
       <button type="submit" disabled={busy || !text.trim()}>Отправить</button>
+      {status?.interview?.current && <button type="button" disabled={busy || !!text.trim()}
+        onClick={() => answer("Пропустить")}>Пропустить</button>}
     </form>;
   }
 
   return <section>
     <h2>{chat.title}</h2>
     <p>{chat.employer}</p>
+    <div className="languages">
+      {language("interview", "Язык интервью")}
+      {language("letter", "Язык письма")}
+    </div>
     {status?.messages.map((message, index) => <p key={index} className={message.role}>{message.text}</p>)}
     {partial && <p className="assistant">{partial}</p>}
     <output>{progress}</output>
