@@ -40,7 +40,10 @@ function Panel() {
       setId(target);
       if (target) return connect(target, "check");
       setChecking(false);
-    }).catch(() => setStatus("Не удалось открыть хранилище расширения."));
+    }).catch(() => {
+      setChecking(false);
+      setStatus("Не удалось открыть хранилище расширения.");
+    });
   }, []);
 
   function check(event: FormEvent) {

@@ -7,16 +7,18 @@ const secret = () => randomBytes(32).toString("hex");
 const verifier = (value: string) => ({ S: createHash("sha256").update(value).digest("hex") });
 const deviceKey = (deviceId: string) => ({ name: { S: "device#" + deviceId } });
 
-export async function manageDevice(deploymentId: string, action: string, argument: string) {
-  const creating = action === "pair";
-  const deviceId = creating ? randomBytes(16).toString("hex") : argument;
+type DeviceCommand = { action: "pair"; label: string } | { action: "rotate" | "revoke"; deviceId: string };
+
+export async function manageDevice(deploymentId: string, command: DeviceCommand) {
+  const creating = command.action === "pair";
+  const deviceId = creating ? randomBytes(16).toString("hex") : command.deviceId;
   if (!/^[a-f0-9]{32}$/.test(deviceId)) throw new Error("Invalid device");
   const values = { ":id": { S: deploymentId }, ":generation": { S: randomUUID() } };
   const device = {
     TableName, Key: deviceKey(deviceId),
     ConditionExpression: "deploymentId = :id",
   };
-  if (action === "revoke") {
+  if (command.action === "revoke") {
     await db.send(new UpdateItemCommand({
       ...device,
       UpdateExpression: "SET generation = :generation REMOVE codeHash, expiresAt, tokenHash",
@@ -34,7 +36,7 @@ export async function manageDevice(deploymentId: string, action: string, argumen
     ExpressionAttributeNames: creating ? { "#name": "name" } : undefined,
     ExpressionAttributeValues: {
       ...values, ":code": verifier(code), ":expiry": { N: String(expiresAt) },
-      ...(creating && { ":label": { S: argument } }),
+      ...(creating && { ":label": { S: command.label } }),
     },
   }));
   return { deviceId, code, expiresAt };
@@ -61,8 +63,8 @@ export async function redeem(deploymentId: string, code: unknown) {
 }
 
 export async function authorize(deploymentId: string, authorization: string | undefined) {
-  const token = authorization?.match(/^Bearer ([a-f0-9]{96})$/)?.[1];
-  if (!token) return;
+  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
+  if (!isCredential(token)) return;
   const device = { TableName, Key: deviceKey(token.slice(0, 32)) };
   const applicant = { TableName, Key: { name: { S: "applicant#" + deploymentId } } };
   const result = await db.send(new TransactGetItemsCommand({

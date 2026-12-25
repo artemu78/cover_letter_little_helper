@@ -8,8 +8,16 @@ const key = (id: string) => endpoint + "/" + id;
 const selected = endpoint + "/selected";
 export class ConnectionError extends Error {}
 
+async function restrictStorage() {
+  try {
+    await storage.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  } catch {
+    throw new ConnectionError("Не удалось открыть хранилище расширения.");
+  }
+}
+
 export async function savedTarget() {
-  await storage.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  await restrictStorage();
   const id = (await storage.get(selected))[selected];
   return isDeploymentId(id) ? id : "";
 }
@@ -28,6 +36,7 @@ async function request(path: string, options: RequestInit = {}) {
 }
 
 export async function verify(id: string) {
+  await restrictStorage();
   const health: unknown = await request(healthPath);
   if (!isLocalHealth(health)) throw new ConnectionError("Несовместимый сервер. Проверьте режим и версию.");
   if (health.deploymentId !== id) throw new ConnectionError("Идентификатор сервера не совпадает. Проверьте данные в терминале.");

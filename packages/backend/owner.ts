@@ -4,11 +4,12 @@ import { manageDevice } from "./devices.ts";
 
 async function main() {
   const [action, argument, ...extra] = process.argv.slice(2);
-  if (!["pair", "rotate", "revoke"].includes(action) || !argument?.trim() || argument.length > 80 || extra.length) {
+  if (!argument?.trim() || argument.length > 80 || extra.length) {
     throw new Error("Invalid command");
   }
+  if (action !== "pair" && action !== "rotate" && action !== "revoke") throw new Error("Invalid command");
   const id = await deploymentId();
-  const details = await manageDevice(id, action, argument);
+  const details = await manageDevice(id, action === "pair" ? { action, label: argument } : { action, deviceId: argument });
   console.log(JSON.stringify({ endpoint, deploymentId: id, ...details }));
 }
 
