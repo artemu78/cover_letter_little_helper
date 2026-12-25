@@ -1,0 +1,21 @@
+import { build } from "esbuild";
+import { copyFile } from "node:fs/promises";
+
+await build({
+  entryPoints: ["packages/backend/handler.ts"],
+  outfile: "dist/backend/handler.cjs",
+  bundle: true,
+  platform: "node",
+  target: "node22",
+});
+
+await build({
+  entryPoints: ["packages/extension/panel.tsx", "packages/extension/worker.ts"],
+  outdir: "dist/extension",
+  bundle: true,
+  jsx: "automatic",
+  define: { "process.env.NODE_ENV": '"production"' },
+});
+for (const file of ["manifest.json", "panel.html", "panel.css"]) {
+  await copyFile("packages/extension/" + file, "dist/extension/" + file);
+}

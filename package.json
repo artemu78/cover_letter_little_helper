@@ -1,0 +1,23 @@
+{
+  "name": "cover-letter-little-helper",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test --test-timeout=30000 tests/*.test.ts",
+    "local": "npm run build && node scripts/local.ts",
+    "test:local": "node --test --test-timeout=30000 tests/local.integration.ts"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.1.31",
+    "@types/node": "22.20.4",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "esbuild": "0.28.1",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3"
+  }
+}

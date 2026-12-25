@@ -1,0 +1,9 @@
+{
+  "name": "@helper/backend",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@helper/contracts": "0.0.1",
+    "@aws-sdk/client-dynamodb": "3.1197.0"
+  }
+}

@@ -1,0 +1,27 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Parameters:
+  Architecture:
+    Type: String
+    Default: x86_64
+    AllowedValues: [x86_64, arm64]
+Resources:
+  # Local-only SAM template. Keep logs in the terminal and omit CloudWatch
+  # Log Groups intentionally. Cloud deployment requires a separate template.
+  LocalHealth:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs22.x
+      Architectures: [!Ref Architecture]
+      CodeUri: ../dist/backend/
+      Handler: handler.handler
+      Timeout: 8
+      Environment:
+        Variables:
+          DYNAMODB_ENDPOINT: http://dynamodb:8000
+      Events:
+        Health:
+          Type: Api
+          Properties:
+            Path: /health
+            Method: GET
