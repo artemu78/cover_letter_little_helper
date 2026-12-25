@@ -40,7 +40,7 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
         {proposal && profile.version > 0 && <strong>{changes[proposal.change]}</strong>}
         {proposal && previous && <>
           <p>В профиле — {previous.value}</p>
-          <label>Решение
+          <label><span>Решение</span>
             <select required value={proposal.decision ?? ""} onChange={event =>
               changeFact(fact.id, { decision: event.target.value as Proposal["decision"] })}>
               <option value="">Выберите решение</option>
@@ -53,14 +53,14 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
           <textarea required rows={2} maxLength={4000} value={fact.value} disabled={proposal?.decision === "keep"}
             onChange={event => changeFact(fact.id, { value: event.target.value })} />
         </label>
-        {fact.kind !== "role" && roles.length > 0 && <label>Связанная роль
+        {fact.kind !== "role" && roles.length > 0 && <label><span>Связанная роль</span>
           <select value={fact.roleId ?? ""} disabled={proposal?.decision === "keep"}
             onChange={event => changeFact(fact.id, { roleId: event.target.value || undefined })}>
             <option value="">Без привязки</option>
             {roles.map(role => <option key={role.id} value={role.id}>{role.value}</option>)}
           </select>
         </label>}
-        <label>Уровень раскрытия
+        <label><span>Уровень раскрытия</span>
           <select value={fact.disclosure} disabled={!!proposal && !!previous}
             onChange={event => changeFact(fact.id, { disclosure: event.target.value as Fact["disclosure"] })}>
             {levels.map(level => <option key={level}>{level}</option>)}
@@ -81,7 +81,7 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
         <small>Связанные факты</small>
         <ul>{story.factIds.map(id => <li key={id}>{facts.get(id)?.value}</li>)}</ul>
         {affected && <label><input type="checkbox" required checked={!!story.reviewed}
-          onChange={event => changeStory(story.id, { reviewed: event.target.checked })} />
+          onChange={event => changeStory(story.id, { reviewed: event.target.checked })} />{" "}
           Проверил историю с учётом изменений</label>}
       </div>;
     })}

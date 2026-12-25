@@ -46,8 +46,7 @@ function validProfile(profile: Profile) {
       new Set(story.factIds).size === story.factIds.length && story.factIds.every(id => ids.has(id)));
 }
 
-function merge(profile: Profile, draft: Preview): Profile | undefined {
-  if (!validText(draft.text, 100000) || !Array.isArray(draft.facts) || !Array.isArray(draft.stories)) return;
+function mergeFacts(profile: Profile, draft: Preview) {
   const facts = new Map(profile.facts.map(fact => [fact.id, fact]));
   const seen = new Set<string>();
   for (const proposal of draft.facts) {
@@ -66,11 +65,18 @@ function merge(profile: Profile, draft: Preview): Profile | undefined {
     };
     facts.set(id, fact);
   }
+  return [...facts.values()];
+}
+
+function merge(profile: Profile, draft: Preview): Profile | undefined {
+  if (!validText(draft.text, 100000)) return;
+  const facts = mergeFacts(profile, draft);
+  if (!facts) return;
   if (draft.stories.some(story => changedLinks(story, profile.facts, draft.facts) && story.reviewed !== true)) return;
-  const stories = updateStories(profile, [...facts.values()], draft.stories);
+  const stories = updateStories(profile, facts, draft.stories);
   if (!stories) return;
   return { cvId: draft.cvId, version: profile.version + 1, cvVersion: profile.cvVersion + 1,
-    text: draft.text, facts: [...facts.values()], stories };
+    text: draft.text, facts, stories };
 }
 
 function updateStories(profile: Profile, facts: Fact[], edits: Story[]) {
@@ -145,6 +151,14 @@ async function preview(session: Session, profile: Profile, body: unknown, key?: 
   }
 }
 
+function approve(session: Session, profile: Profile, body: object) {
+  if (!("approved" in body) || body.approved !== true) return invalid;
+  const draft = body as unknown as Preview;
+  if (!reviewed(session, draft)) return conflict;
+  const next = merge(profile, draft);
+  return next ? save(session, profile, next) : invalid;
+}
+
 export async function profileRequest(session: Session, method: string, path: string, body: unknown, providerKey?: string) {
   const profile = await readProfile(session);
   if (path === profilePath && method === "GET") return { status: 200, data: profile };
@@ -158,11 +172,6 @@ export async function profileRequest(session: Session, method: string, path: str
     const next = editProfile(profile, body as unknown as Profile);
     if (next) return save(session, profile, next);
   }
-  if (method === "POST" && path === approvePath && "approved" in body && body.approved === true) {
-    const draft = body as unknown as Preview;
-    if (!reviewed(session, draft)) return conflict;
-    const next = merge(profile, draft);
-    if (next) return save(session, profile, next);
-  }
+  if (method === "POST" && path === approvePath) return approve(session, profile, body);
   return invalid;
 }

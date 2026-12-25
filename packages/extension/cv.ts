@@ -12,7 +12,11 @@ async function pdf(bytes: Uint8Array) {
     for (let index = 1; index <= document.numPages; index++) {
       const page = await document.getPage(index);
       const content = await page.getTextContent();
-      pages.push(content.items.map(item => "str" in item ? item.str + (item.hasEOL ? "\n" : "") : "").join(""));
+      const text = content.items.map(item => {
+        if (!("str" in item)) return "";
+        return item.str + (item.hasEOL ? "\n" : "");
+      });
+      pages.push(text.join(""));
       page.cleanup();
     }
   } finally {
@@ -67,7 +71,7 @@ export async function storeOriginal(id: string, pending?: PendingCV, approvedId?
     const request = indexedDB.open("cv", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("originals");
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(request.error ?? new Error("Cannot open CV storage"));
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -85,7 +89,7 @@ export async function storeOriginal(id: string, pending?: PendingCV, approvedId?
         };
       }
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error ?? new Error("CV storage transaction aborted"));
     });
   } finally {
     database.close();

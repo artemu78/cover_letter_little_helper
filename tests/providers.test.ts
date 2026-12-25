@@ -122,7 +122,8 @@ test("CV preview is editable, stays private until approval and unlocks interview
       facts: [{ id: "dev", kind: "role", value: "Разработчик" }, { id: "lead", kind: "role", value: "Тимлид" }],
       stories: [{ text: "Вёл проект", factIds: ["dev", "lead"] }],
     });
-    return new Response("data: " + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: "stop" }] }) +
+    const content = "```json\n" + text + "\n```";
+    return new Response("data: " + JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] }) +
       "\n\ndata: [DONE]\n\n");
   }, false);
   const selection = { provider: "openai", model: "example" };

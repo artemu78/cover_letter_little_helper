@@ -50,8 +50,9 @@ async function request(path: string, options: RequestInit = {}) {
 
 export async function profileRequest<T>(id: string, token: string, path: string, body?: unknown, apiKey?: string) {
   await verify(id);
+  const writeMethod = path === profilePath ? "PATCH" : "POST";
   const result = await request(path, {
-    method: !body ? "GET" : path === profilePath ? "PATCH" : "POST",
+    method: body === undefined ? "GET" : writeMethod,
     headers: {
       "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
       ...(apiKey && { "X-Provider-Key": apiKey }),
