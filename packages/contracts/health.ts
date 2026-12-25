@@ -1,5 +1,23 @@
 export const endpoint = "https://127.0.0.1:3443";
 export const healthPath = "/health";
+export const pairPath = "/v1/pair";
+export const applicantPath = "/v1/applicant";
+
+export interface Preferences {
+  version: number;
+  instructions: string;
+}
+
+export function isPreferences(value: unknown): value is Preferences {
+  if (!value || typeof value !== "object") return false;
+  const data = value as Partial<Preferences>;
+  return typeof data.version === "number" && Number.isSafeInteger(data.version) && data.version >= 0 &&
+    typeof data.instructions === "string" && data.instructions.length <= 4000;
+}
+
+export function isCredential(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{96}$/.test(value);
+}
 
 export interface Health {
   version: 1;

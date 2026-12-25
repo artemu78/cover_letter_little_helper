@@ -2,19 +2,54 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { endpoint, healthPath, isLocalHealth } from "../packages/contracts/health.ts";
+import { applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
 let ready = false;
+const routes = new Map([
+  ["GET " + healthPath, healthPath],
+  ["POST " + pairPath, pairPath],
+  ["GET " + applicantPath, applicantPath],
+  ["PATCH " + applicantPath, applicantPath],
+]);
+
+async function forward(request: IncomingMessage, response: ServerResponse, path: string) {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 16384) {
+      response.writeHead(413).end();
+      return;
+    }
+    chunks.push(chunk);
+  }
+  const result = await fetch(samAddress.origin + path, {
+    method: request.method,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Deployment-Id": request.headers["x-deployment-id"]?.toString() ?? "",
+      ...(path === applicantPath && request.headers.authorization && { Authorization: request.headers.authorization }),
+    },
+    body: request.method === "GET" ? undefined : Buffer.concat(chunks),
+    redirect: "error", signal: AbortSignal.timeout(12000),
+  });
+  const data = await result.json();
+  response.writeHead(result.status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  response.end(JSON.stringify(data));
+}
+
 const server = createServer({
   key: readFileSync(".local/key.pem"),
   cert: readFileSync(".local/cert.pem"),
   minVersion: "TLSv1.2",
 }, async (request, response) => {
-  if (request.method !== "GET" || request.url !== healthPath || request.headers.host !== address.host) {
+  const path = routes.get(request.method + " " + request.url);
+  if (!path || request.headers.host !== address.host) {
     response.writeHead(404).end();
     return;
   }
@@ -23,6 +58,7 @@ const server = createServer({
     return;
   }
   try {
+    if (path !== healthPath) return await forward(request, response, path);
     const health = await readSamHealth();
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));

@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test --test-timeout=30000 tests/*.test.ts",
     "local": "npm run build && node scripts/local.ts",
+    "device": "docker run --rm --network cover-letter-local -e DYNAMODB_ENDPOINT=http://dynamodb:8000 -v \"$PWD/dist/owner:/app:ro\" node:22-slim node /app/owner.mjs",
     "test:local": "node --test --test-timeout=30000 tests/local.integration.ts"
   },
   "devDependencies": {

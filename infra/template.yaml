@@ -25,3 +25,18 @@ Resources:
           Properties:
             Path: /health
             Method: GET
+        Pair:
+          Type: Api
+          Properties:
+            Path: /v1/pair
+            Method: POST
+        ReadApplicant:
+          Type: Api
+          Properties:
+            Path: /v1/applicant
+            Method: GET
+        UpdateApplicant:
+          Type: Api
+          Properties:
+            Path: /v1/applicant
+            Method: PATCH
