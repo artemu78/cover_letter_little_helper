@@ -75,6 +75,7 @@ export async function authorize(deploymentId: string, authorization: string | un
   if (record?.deploymentId?.S !== deploymentId || !record.generation?.S || record.tokenHash?.S !== hash.S) return;
   const preferences = result.Responses?.[1]?.Item;
   return {
+    deploymentId,
     applicant,
     preferences: { version: Number(preferences?.revision?.N ?? 0), instructions: preferences?.instructions?.S ?? "" },
     access: {

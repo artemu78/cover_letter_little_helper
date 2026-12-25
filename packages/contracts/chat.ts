@@ -1,4 +1,7 @@
+import type { Selection, Usage } from "./providers.ts";
+
 export interface Turn {
+  selection?: Selection;
   operationId: string;
   expectedRevision: number;
   action: "answer" | "retry";
@@ -12,6 +15,7 @@ export interface Message {
 }
 
 export interface Chat {
+  usage?: Usage & { incomplete: (keyof Usage)[] };
   revision: number;
   messages: Message[];
   calls: number;
@@ -26,6 +30,8 @@ export interface Event {
   type: "progress" | "delta" | "usage" | "done" | "error";
   text?: string;
   tokens?: number;
+  usage?: Usage;
+  failure?: "invalidKey" | "provider" | "context" | "incomplete";
   uncertain?: boolean;
 }
 

@@ -1,11 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { chatsPath, endpoint, operationPath, type Event, type Status, type Turn } from "@helper/contracts";
-import { verify } from "./connection.ts";
+import { savedModel, verify } from "./connection.ts";
+
+const failures = {
+  invalidKey: "Проверьте API-ключ провайдера.",
+  provider: "Ошибка провайдера. Проверьте модель и доступ.",
+  context: "Выберите модель с большим контекстом.",
+  incomplete: "Провайдер не завершил ответ.",
+};
 
 interface Pointer {
   chatId: string;
   operationId: string;
   previousId?: string;
+}
+
+function completionMessage(event: Event) {
+  if (event.type === "done") return "Ответ сохранён";
+  if (event.failure) return failures[event.failure];
+  return "Не удалось подтвердить завершение запроса.";
 }
 
 export function Conversation({ id, token }: { id: string; token: string }) {
@@ -20,11 +33,14 @@ export function Conversation({ id, token }: { id: string; token: string }) {
   const [partial, setPartial] = useState("");
   const [controller] = useState(() => new AbortController());
 
-  async function request(path: string, turn?: Turn) {
+  async function request(path: string, turn?: Turn, apiKey?: string) {
     await verify(id);
     const response = await fetch(endpoint + path, {
       method: turn ? "POST" : "GET",
-      headers: { "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token },
+      headers: {
+        "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
+        ...(apiKey && { "X-Provider-Key": apiKey }),
+      },
       credentials: "omit", redirect: "error", cache: "no-store",
       body: turn && JSON.stringify(turn),
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
@@ -66,7 +82,7 @@ export function Conversation({ id, token }: { id: string; token: string }) {
       setPartial("");
       const last = saved.events.at(-1)!;
       if (last.type === "done" || last.type === "error") {
-        setProgress(last.type === "done" ? "Ответ сохранён" : "Не удалось подтвердить завершение запроса.");
+        setProgress(completionMessage(last));
         return;
       }
       setProgress("Готовим ответ…");
@@ -89,6 +105,8 @@ export function Conversation({ id, token }: { id: string; token: string }) {
         return;
       }
       const chatId = previous?.chatId ?? crypto.randomUUID();
+      const selected = await savedModel(id);
+      if (selected) turn.selection = { provider: selected.provider, model: selected.model };
       const pointer = { chatId, operationId: turn.operationId, previousId: previous?.operationId };
       await navigator.locks.request(key, async () => {
         const current = (await chrome.storage.local.get(key))[key] as Pointer | undefined;
@@ -100,7 +118,7 @@ export function Conversation({ id, token }: { id: string; token: string }) {
       setPartial("");
       setProgress("Отправляем сообщение…");
       try {
-        const response = await request(chatsPath + chatId + "/turns", turn);
+        const response = await request(chatsPath + chatId + "/turns", turn, selected?.apiKey);
         const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
         let pending = "";
         let sequence = 0;
@@ -138,33 +156,40 @@ export function Conversation({ id, token }: { id: string; token: string }) {
     return () => controller.abort();
   }, []);
 
-  const retry = status?.events.at(-1)?.type === "error";
-  return <section>
-    <h2>Чат с симулятором</h2>
-    {status?.messages.map((message, index) => <p key={index} className={message.role}>{message.text}</p>)}
-    {partial && <p className="assistant">{partial}</p>}
-    <output>{progress}</output>
-    {status && <small>Вызовов симулятора: {status.calls}</small>}
-    {expired ? <button type="button" onClick={async () => {
+  function actions() {
+    if (expired) return <button type="button" onClick={async () => {
       await chrome.storage.local.remove(key);
       setStatus(undefined);
       setExpired(false);
       setFailed(false);
       setProgress("");
-    }}>Начать новый чат</button> :
-      failed ? <button type="button" onClick={() => void run()}>Проверить статус</button> :
-      retry && status ? <button type="button" disabled={busy} onClick={() => void run({
+    }}>Начать новый чат</button>;
+    if (failed) return <button type="button" onClick={() => void run()}>Проверить статус</button>;
+    if (status?.events.at(-1)?.type === "error") {
+      return <button type="button" disabled={busy} onClick={() => void run({
         action: "retry", operationId: crypto.randomUUID(), expectedRevision: status.revision,
         retryOf: status.turn.operationId, text: status.turn.text,
-      })}>Повторить</button> :
-      <form onSubmit={event => {
-        event.preventDefault();
-        void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0, text });
-      }}>
-        <label htmlFor="message">Сообщение</label>
-        <textarea id="message" value={text} maxLength={2000} disabled={busy} required
-          onChange={event => setText(event.target.value)} />
-        <button type="submit" disabled={busy || !text.trim()}>Отправить</button>
-      </form>}
+      })}>Повторить</button>;
+    }
+    return <form onSubmit={event => {
+      event.preventDefault();
+      void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0, text });
+    }}>
+      <label htmlFor="message">Сообщение</label>
+      <textarea id="message" value={text} maxLength={2000} disabled={busy} required
+        onChange={event => setText(event.target.value)} />
+      <button type="submit" disabled={busy || !text.trim()}>Отправить</button>
+    </form>;
+  }
+
+  return <section>
+    <h2>Чат</h2>
+    {status?.messages.map((message, index) => <p key={index} className={message.role}>{message.text}</p>)}
+    {partial && <p className="assistant">{partial}</p>}
+    <output>{progress}</output>
+    {status?.usage ? <small>Токены · вход {status.usage.input ?? "—"} · выход {status.usage.output ?? "—"} · из кэша {status.usage.cached ?? "—"}
+      {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
+      status && <small>Вызовов симулятора: {status.calls}</small>}
+    {actions()}
   </section>;
 }

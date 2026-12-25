@@ -41,6 +41,21 @@ Resources:
           Properties:
             Path: /v1/applicant
             Method: PATCH
+        ReadConsent:
+          Type: Api
+          Properties:
+            Path: /v1/providers/{provider}/consent
+            Method: GET
+        ApproveConsent:
+          Type: Api
+          Properties:
+            Path: /v1/providers/{provider}/consent
+            Method: POST
+        Models:
+          Type: Api
+          Properties:
+            Path: /v1/providers/{provider}/models
+            Method: POST
         Turn:
           Type: Api
           Properties:

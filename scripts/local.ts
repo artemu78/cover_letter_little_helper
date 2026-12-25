@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { chatRoute, operationPath, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
+import { chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
@@ -18,6 +18,8 @@ const routes = new Map([
 ]);
 
 function samPath(method: string, url: string) {
+  const provider = providerRoute.exec(url);
+  if (provider && (method === "POST" || (method === "GET" && provider[2] === "consent"))) return url;
   const route = chatRoute.exec(url);
   if (!route) return routes.get(method + " " + url);
   const chatId = encodeURIComponent(route[1]);
@@ -47,7 +49,11 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
   target.pathname = path;
   const result = fetch(target, {
     method: request.method,
-    headers,
+    headers: {
+      ...headers,
+      ...(request.method === "POST" && (chatRoute.test(path) || path.endsWith("/models")) &&
+        request.headers["x-provider-key"] && { "X-Provider-Key": request.headers["x-provider-key"].toString() }),
+    },
     body: request.method === "GET" ? undefined : body,
     redirect: "error", signal: AbortSignal.timeout(15000),
   });
