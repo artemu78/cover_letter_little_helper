@@ -1,5 +1,8 @@
 import { Conversation } from "./conversation.tsx";
 import { ModelSettings } from "./model.tsx";
+import { ProfileSection } from "./profile.tsx";
+import type { DeviceModel } from "./connection.ts";
+import type { Profile } from "@helper/contracts";
 import { useEffect, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { endpoint, isDeploymentId } from "@helper/contracts";
@@ -12,9 +15,13 @@ function Panel() {
   const [verified, setVerified] = useState(false);
   const [draft, setDraft] = useState<Draft>();
   const [code, setCode] = useState("");
+  const [model, setModel] = useState<DeviceModel>();
+  const [profile, setProfile] = useState<Profile>();
 
   async function connect(target: string, action: "check" | "pair" | "save") {
     setChecking(true);
+    setModel(undefined);
+    setProfile(undefined);
     setStatus("Проверяем подключение…");
     setVerified(false);
     try {
@@ -69,6 +76,8 @@ function Panel() {
           setStatus("");
           setVerified(false);
           setDraft(undefined);
+          setModel(undefined);
+          setProfile(undefined);
           setCode("");
         }} />
       <button type="submit" disabled={checking}>Проверить подключение</button>
@@ -96,8 +105,10 @@ function Panel() {
     </form>}
     <output>{status}</output>
     {verified && draft && <>
-      <ModelSettings key={id} id={id.trim()} token={draft.token} />
-      <Conversation key={id} id={id.trim()} token={draft.token} />
+      <ModelSettings key={id} id={id.trim()} token={draft.token} onSelection={setModel} />
+      <ProfileSection key={id} id={id.trim()} token={draft.token} model={model} onLoad={setProfile} />
+      {model && !profile?.version ? <p>Одобрите профиль опыта, чтобы начать интервью.</p> :
+        <Conversation key={id} id={id.trim()} token={draft.token} />}
     </>}
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;

@@ -10,7 +10,9 @@ function limits(model: Model) {
   ].filter(Boolean).join(" · ");
 }
 
-export function ModelSettings({ id, token }: Readonly<{ id: string; token: string }>) {
+export function ModelSettings({ id, token, onSelection }: Readonly<{
+  id: string; token: string; onSelection: (model?: DeviceModel) => void;
+}>) {
   const [active, setActive] = useState<DeviceModel>();
   const [provider, setProvider] = useState<Provider | "">("");
   const [model, setModel] = useState("");
@@ -24,6 +26,7 @@ export function ModelSettings({ id, token }: Readonly<{ id: string; token: strin
     function restore() {
       void savedModel(id).then(saved => {
         setActive(saved);
+        onSelection(saved);
         setProvider(saved?.provider ?? "");
         setModel(saved?.model ?? "");
         setApiKey(saved?.apiKey ?? "");
@@ -72,6 +75,7 @@ export function ModelSettings({ id, token }: Readonly<{ id: string; token: strin
       const saved = { ...selection, apiKey };
       await saveModel(id, saved);
       setActive(saved);
+      onSelection(saved);
       setConsent(false);
     } catch (error) {
       setStatus(error instanceof ConnectionError ? error.message : "Не удалось сохранить модель.");

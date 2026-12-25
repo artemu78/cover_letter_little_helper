@@ -56,6 +56,31 @@ Resources:
           Properties:
             Path: /v1/providers/{provider}/models
             Method: POST
+        ReadProfile:
+          Type: Api
+          Properties:
+            Path: /v1/profile
+            Method: GET
+        EditProfile:
+          Type: Api
+          Properties:
+            Path: /v1/profile
+            Method: PATCH
+        ExportProfile:
+          Type: Api
+          Properties:
+            Path: /v1/profile/export
+            Method: GET
+        PreviewCV:
+          Type: Api
+          Properties:
+            Path: /v1/cv/preview
+            Method: POST
+        ApproveCV:
+          Type: Api
+          Properties:
+            Path: /v1/cv/approve
+            Method: POST
         Turn:
           Type: Api
           Properties:

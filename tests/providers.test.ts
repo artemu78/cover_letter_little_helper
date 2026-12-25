@@ -56,7 +56,7 @@ function stream(url: string) {
 }
 
 // Keep the Lambda handler and graph real. Stand in for the two external services.
-function services(t: TestContext, response = stream) {
+function services(t: TestContext, response = stream, withProfile = true) {
   type Item = Record<string, AttributeValue>;
   const records = new Map<string, Item>([
     ["local", { id: { S: deploymentId } }],
@@ -65,6 +65,13 @@ function services(t: TestContext, response = stream) {
       tokenHash: { S: createHash("sha256").update(token).digest("hex") },
     }],
   ]);
+  if (withProfile) records.set("profile#" + deploymentId, {
+    data: { S: JSON.stringify({ version: 1, cvVersion: 1, text: "Опыт", facts: [
+      { id: "dev", kind: "role", value: "Разработчик", confirmed: true, disclosure: "Public", source: "cv" },
+      { id: "interview", kind: "achievement", value: "Провёл аудит", confirmed: true,
+        disclosure: "Ask first", source: "interview", answeredAt: 1700000000000 },
+    ], stories: [] }) },
+  });
   const read = (Key: Item) => ({ Item: records.get(Key.name.S!) });
   t.mock.method(DynamoDBClient.prototype, "send", async (command: unknown) => {
     if (command instanceof GetItemCommand) return read(command.input.Key!);
@@ -95,6 +102,133 @@ function services(t: TestContext, response = stream) {
   });
   return calls;
 }
+
+test("CV analysis and interviews require consent and an approved profile respectively", async t => {
+  const calls = services(t, stream, false);
+  const selection = { provider: "openai", model: "example" };
+  const post = (path: string, body: unknown) => handler({ httpMethod: "POST", path,
+    headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify(body) });
+  const cv = { version: 0, selection, text: "Разработчик в А" };
+  assert.equal((await post("/v1/cv/preview", cv)).statusCode, 403);
+  await post("/v1/providers/openai/consent", { approved: true });
+  const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт", selection };
+  assert.equal((await post("/v1/chats/one/turns", turn)).statusCode, 403);
+  assert.equal(calls.length, 0);
+});
+
+test("CV preview is editable, stays private until approval and unlocks interviews only after approval", async t => {
+  const calls = services(t, () => {
+    const text = JSON.stringify({
+      facts: [{ id: "dev", kind: "role", value: "Разработчик" }, { id: "lead", kind: "role", value: "Тимлид" }],
+      stories: [{ text: "Вёл проект", factIds: ["dev", "lead"] }],
+    });
+    return new Response("data: " + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: "stop" }] }) +
+      "\n\ndata: [DONE]\n\n");
+  }, false);
+  const selection = { provider: "openai", model: "example" };
+  const post = (path: string, body: unknown) => handler({ httpMethod: "POST", path,
+    headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify(body) });
+  const read = async () => JSON.parse((await handler({ httpMethod: "GET", headers, path: "/v1/profile" })).body);
+  await post("/v1/providers/openai/consent", { approved: true });
+  const cv = { version: 0, selection, text: "Разработчик и тимлид" };
+  const result = await post("/v1/cv/preview", cv);
+  assert.equal(result.statusCode, 200);
+  const draft = JSON.parse(result.body);
+  assert.equal((await read()).version, 0);
+  assert.equal(draft.facts.length, 2);
+  draft.facts[0].value = "Старший разработчик";
+  draft.facts[0].disclosure = "Private";
+  draft.stories[0].text = "Вёл команду";
+  assert.equal((await post("/v1/cv/approve", draft)).statusCode, 400);
+  const approved = await post("/v1/cv/approve", { ...draft, approved: true });
+  assert.equal(approved.statusCode, 200);
+  const profile = await read();
+  assert.equal(profile.version, 1);
+  assert.equal(profile.text, cv.text);
+  assert.equal(profile.facts[0].value, "Старший разработчик");
+  assert.equal(profile.facts[0].confirmed, true);
+  assert.equal(profile.stories[0].text, "Вёл команду");
+  assert.deepEqual(profile.stories[0].factIds, profile.facts.map((fact: { id: string }) => fact.id));
+  assert.equal((await post("/v1/cv/approve", { ...draft, approved: true })).statusCode, 409);
+  assert.equal((await post("/v1/cv/approve", { ...draft, version: 1, approved: true })).statusCode, 409);
+  const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт", selection };
+  assert.equal((await post("/v1/chats/one/turns", turn)).statusCode, 200);
+  assert.match(await calls.at(-1)!.text(), /Старший разработчик.*Private.*Вёл команду/);
+});
+
+test("replacement needs a decision, preserves omissions and disclosure, and exports the corrected story", async t => {
+  services(t, () => {
+    const text = JSON.stringify({
+      facts: [
+        { id: "lead", kind: "role", value: "Лид", existingId: "dev", change: "contradiction" },
+        { id: "skill", kind: "skill", value: "SQL", roleId: "lead" },
+      ], stories: [],
+    });
+    return new Response("data: " + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: "stop" }] }) +
+      "\n\ndata: [DONE]\n\n");
+  });
+  const api = async (path: string, method = "GET", data?: unknown) => {
+    const result = await handler({ httpMethod: method, path: "/v1/" + path,
+      headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify(data) });
+    return { status: result.statusCode, data: JSON.parse(result.body) };
+  };
+  const profile = (await api("profile")).data;
+  profile.facts[0].disclosure = "Private";
+  profile.stories.push({ id: "team", text: "Разработчик в команде", factIds: ["dev"] });
+  assert.equal((await api("profile", "PATCH", profile)).status, 200);
+  await api("providers/openai/consent", "POST", { approved: true });
+  const input = { version: 2, selection: { provider: "openai", model: "example" }, text: "Лид, SQL" };
+  const draft = (await api("cv/preview", "POST", input)).data;
+  assert.equal((await api("cv/approve", "POST", { ...draft, text: "Другое CV", approved: true })).status, 409);
+  assert.deepEqual(draft.facts.map((fact: {change: string}) => fact.change), ["contradiction", "addition"]);
+  const approve = () => api("cv/approve", "POST", { ...draft, approved: true });
+  assert.equal((await approve()).status, 400);
+  draft.facts[0].decision = "replace";
+  draft.facts[0].disclosure = "Public";
+  assert.equal((await approve()).status, 400);
+  draft.stories[0].text = "Лид в команде";
+  assert.equal((await approve()).status, 200);
+  const saved = (await api("profile")).data;
+  assert.equal(saved.facts[0].disclosure, "Private");
+  assert.deepEqual(saved.facts[1], profile.facts[1]);
+  assert.equal(saved.facts[2].roleId, "dev");
+  assert.equal((await api("profile", "PATCH", profile)).status, 409);
+  const { markdown } = (await api("profile/export")).data;
+  assert.match(markdown, /Лид.*Private.*Подтверждён/);
+  assert.match(markdown, /SQL/);
+  assert.match(markdown, /Лид в команде/);
+  assert.doesNotMatch(markdown, /Разработчик/);
+  saved.facts[2].confirmed = false;
+  saved.facts[2].disclosure = "Ask first";
+  assert.equal((await api("profile", "PATCH", saved)).status, 200);
+  assert.match((await api("profile/export")).data.markdown, /SQL.*Ask first.*Не подтверждён/);
+  const replacement = (await api("cv/preview", "POST", { ...input, version: 4 })).data;
+  assert.equal((await api("cv/approve", "POST", { ...replacement, approved: true })).status, 200);
+  assert.equal((await api("profile")).data.facts.length, 3);
+});
+
+test("a long CV can be read intact after approval and subsequent edits", async t => {
+  const facts = Array.from({ length: 60 }, (_, index) => ({
+    id: "p" + index, kind: "project", value: "П" + index + " — " + "я".repeat(3000),
+  }));
+  services(t, () => new Response("data: " + JSON.stringify({
+    choices: [{ delta: { content: JSON.stringify({ facts, stories: [] }) }, finish_reason: "stop" }],
+  }) + "\n\ndata: [DONE]\n\n"), false);
+  const call = (path: string, method: string, body?: unknown) => handler({ httpMethod: method, path: "/v1/" + path,
+    headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify(body) });
+  await call("providers/openai/consent", "POST", { approved: true });
+  const text = "Опыт".repeat(24000);
+  const draft = JSON.parse((await call("cv/preview", "POST", {
+    version: 0, selection: { provider: "openai", model: "example" }, text,
+  })).body);
+  assert.equal((await call("cv/approve", "POST", { ...draft, approved: true })).statusCode, 200);
+  const saved = JSON.parse((await call("profile", "GET")).body);
+  assert.equal(saved.text, text);
+  assert.equal(saved.facts.at(-1).value, facts.at(-1)!.value);
+  saved.facts.forEach((fact: { value: string }, index: number) => { fact.value = "Проект " + index; });
+  assert.equal((await call("profile", "PATCH", saved)).statusCode, 200);
+  assert.equal(JSON.parse((await call("profile", "GET")).body).facts.at(-1).value, "Проект 59");
+});
 
 test("the API refuses an unapproved provider before accepting a turn or calling the provider", async t => {
   const calls = services(t);

@@ -69,10 +69,11 @@ export async function catalog(provider: Provider, key: string): Promise<Model[]>
 
 type Emit = (event: Omit<Event, "chatId" | "operationId" | "sequence">) => Promise<void>;
 
-function generation(selection: Selection, messages: Message[], instructions: string) {
+function generation(selection: Selection, messages: Message[], instructions: string, prompt?: string) {
   const { provider, model } = selection;
-  const system = "Помоги соискателю подготовить сопроводительное письмо. Отвечай по-русски, не выдумывай опыт. " +
-    "Учитывай личные инструкции: " + instructions;
+  const system = prompt ?? ("Помоги соискателю подготовить сопроводительное письмо. Отвечай по-русски, не выдумывай опыт. " +
+    "Учитывай личные инструкции: " + instructions);
+  const budget = prompt ? 8192 : 1024;
   const history = messages.map(({ role, text }) => ({
     role: role === "applicant" ? "user" : "assistant", content: text,
   }));
@@ -83,18 +84,18 @@ function generation(selection: Selection, messages: Message[], instructions: str
       contents: history.map(({ role, content }) => ({
         role: role === "assistant" ? "model" : role, parts: [{ text: content }],
       })),
-      generationConfig: { maxOutputTokens: 1024 },
+      generationConfig: { maxOutputTokens: budget },
     },
   };
   if (provider === "anthropic") return {
-    path: "/messages", body: { model, system, messages: history, max_tokens: 1024, stream: true },
+    path: "/messages", body: { model, system, messages: history, max_tokens: budget, stream: true },
   };
   return {
     path: "/chat/completions",
     body: {
       model, messages: [{ role: "system", content: system }, ...history],
       stream: true, stream_options: { include_usage: true },
-      ...(provider === "openai" ? { max_completion_tokens: 1024 } : { max_tokens: 1024 }),
+      ...(provider === "openai" ? { max_completion_tokens: budget } : { max_tokens: budget }),
       ...((provider === "openrouter" || provider === "routerai") && { provider: { allow_fallbacks: false } }),
     },
   };
@@ -211,8 +212,8 @@ function completed(provider: Provider, ended: boolean, finish?: string) {
   return ended && ["stop", "STOP", "end_turn", "stop_sequence"].includes(finish ?? "");
 }
 
-export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit) {
-  const { path, body } = generation(selection, messages, instructions);
+export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit, prompt?: string) {
+  const { path, body } = generation(selection, messages, instructions, prompt);
   const response = await request(selection.provider, key, path, body);
   let text = "";
   let finish: string | undefined;
@@ -231,7 +232,7 @@ export async function complete(selection: Selection, key: string, messages: Mess
       ended = update.ended ?? ended;
       usage = { ...usage, ...update.usage };
       if (!update.delta) continue;
-      if (typeof update.delta !== "string" || text.length + update.delta.length > 16000) {
+      if (typeof update.delta !== "string" || text.length + update.delta.length > (prompt ? 500000 : 16000)) {
         throw new ProviderFailure("incomplete");
       }
       text += update.delta;

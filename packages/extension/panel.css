@@ -24,3 +24,12 @@ section p { overflow-wrap: anywhere; white-space: pre-wrap; padding: 10px; borde
 .applicant { background: #d7eee6; margin-left: 24px; }
 .assistant { background: white; margin-right: 24px; }
 section small { display: block; margin-bottom: 10px; }
+.profile-actions, .fact, .fact label { display: grid; gap: 8px; min-width: 0; }
+.profile-actions { margin: 12px 0; }
+.fact { padding: 14px 0; border-bottom: 1px solid #ccd7d3; }
+.fact label:has(input) { display: block; }
+.fact ul { overflow-wrap: anywhere; margin: 0; padding-left: 20px; }
+fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+legend { font-weight: 600; }
+input[type="file"] { box-sizing: border-box; width: 100%; margin-top: 8px; }
+summary { cursor: pointer; }

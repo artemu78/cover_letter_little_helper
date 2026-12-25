@@ -1,0 +1,75 @@
+import { getDocument, GlobalWorkerOptions } from "pdfjs-dist";
+import { unzipSync } from "fflate";
+import { ConnectionError } from "./connection.ts";
+
+GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("pdf.worker.mjs");
+
+async function pdf(bytes: Uint8Array) {
+  const task = getDocument({ data: bytes, isEvalSupported: false, useWasm: false, disableFontFace: true });
+  const pages: string[] = [];
+  try {
+    const document = await task.promise;
+    for (let index = 1; index <= document.numPages; index++) {
+      const page = await document.getPage(index);
+      const content = await page.getTextContent();
+      pages.push(content.items.map(item => "str" in item ? item.str + (item.hasEOL ? "\n" : "") : "").join(""));
+      page.cleanup();
+    }
+  } finally {
+    await task.destroy();
+  }
+  return pages.join("\n");
+}
+
+function docx(bytes: Uint8Array) {
+  const name = "word/document.xml";
+  const xml = unzipSync(bytes, { filter: entry => entry.name === name && entry.originalSize <= 8_000_000 })[name];
+  if (!xml) throw new Error("Missing document");
+  const document = new DOMParser().parseFromString(new TextDecoder().decode(xml), "application/xml");
+  const namespace = document.documentElement.namespaceURI;
+  if (!namespace || document.documentElement.localName !== "document") throw new Error("Invalid document");
+  const paragraphs = document.getElementsByTagNameNS(namespace, "p");
+  return Array.from(paragraphs, paragraph => {
+    const parts = paragraph.getElementsByTagNameNS(namespace, "*");
+    return Array.from(parts, part => {
+      if (part.localName === "t") return part.textContent;
+      if (part.localName === "tab") return "\t";
+      if (part.localName === "br") return "\n";
+      return "";
+    }).join("");
+  }).join("\n");
+}
+
+export async function extract(file: File) {
+  if (file.size > 20_000_000) throw new ConnectionError("Выберите файл до 20 МБ.");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text = "";
+  try {
+    if (/\.pdf$/i.test(file.name)) text = await pdf(bytes);
+    if (/\.docx$/i.test(file.name)) text = docx(bytes);
+  } catch {
+    throw new ConnectionError("Не удалось прочитать файл. Выберите PDF с выделяемым текстом или DOCX.");
+  }
+  if (!text.trim()) throw new ConnectionError("Текст не найден. Для скана нужен PDF с выделяемым текстом или DOCX.");
+  if (text.length > 100000) throw new ConnectionError("Сократите CV до 100 000 символов.");
+  return text.trim();
+}
+
+export async function storeOriginal(id: string, file: File) {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("cv", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("originals");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("originals", "readwrite");
+      transaction.objectStore("originals").put(file, id);
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally {
+    database.close();
+  }
+}

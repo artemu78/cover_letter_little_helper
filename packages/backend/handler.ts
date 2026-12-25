@@ -1,7 +1,8 @@
 import { db, deploymentId } from "./database.ts";
 import { authorize, redeem } from "./devices.ts";
 import { conversation } from "./conversation.ts";
-import { chatRoute, applicantPath, isPreferences, pairPath, providerRoute, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { profileRequest } from "./profile.ts";
+import { chatRoute, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
 import { consentKey, hasConsent } from "./consent.ts";
 import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
@@ -48,9 +49,15 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   }
   const route = chatRoute.exec(event.path);
   const providerRequest = providerRoute.exec(event.path);
-  if (!route && !providerRequest && event.path !== applicantPath) return reply(404, { error: "unknown" });
+  if (!route && !providerRequest && event.path !== applicantPath && !profilePaths.includes(event.path)) {
+    return reply(404, { error: "unknown" });
+  }
   const session = await authorize(id, authorization);
   if (!session) return unauthorized();
+  if (profilePaths.includes(event.path)) {
+    const result = await profileRequest(session, event.httpMethod, event.path, body, event.headers["x-provider-key"]);
+    return reply(result.status, result.data);
+  }
   if (providerRequest) {
     const [, provider, action] = providerRequest;
     if (!isProvider(provider)) return reply(404, { error: "unknown" });

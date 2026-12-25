@@ -1,7 +1,7 @@
 import {
   applicantPath, endpoint, healthPath, isCredential, isDeploymentId, isLocalHealth,
   isPreferences, pairPath, type Preferences, type Selection, type Model, type Provider, providerPath,
-  isProviderKey, isSelection,
+  isProviderKey, isSelection, profilePath, previewPath, approvePath,
 } from "@helper/contracts";
 
 const storage = chrome.storage.local;
@@ -29,12 +29,37 @@ async function request(path: string, options: RequestInit = {}) {
     signal: AbortSignal.timeout(15000),
   });
   if (response.status === 401 && path !== healthPath) return null;
+  if (response.status === 413) throw new ConnectionError("Слишком большой объём данных. Сократите текст профиля.");
+  if (response.status === 400 && (path === profilePath || path === approvePath)) {
+    throw new ConnectionError("Проверьте значения фактов, решения по изменениям и связанные истории.");
+  }
+  if (response.status === 403) throw new ConnectionError("Подтвердите передачу данных провайдеру в настройках модели.");
+  if (response.status === 409 && path !== applicantPath) {
+    throw new ConnectionError("Профиль изменился. Загрузите актуальную версию и проверьте изменения заново.");
+  }
+  if (response.status === 502 && path === previewPath) {
+    throw new ConnectionError("Не удалось получить профиль. Проверьте модель и повторите анализ вручную.");
+  }
   if (response.status === 422) throw new ConnectionError("Проверьте API-ключ провайдера.");
   if (response.status === 409) throw new ConnectionError("Настройки изменились на другом устройстве. Проверьте подключение, чтобы загрузить новую версию.");
   if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
   const body: unknown = await response.json();
   if (!body || typeof body !== "object") throw new Error("Expected a JSON object");
   return body;
+}
+
+export async function profileRequest<T>(id: string, token: string, path: string, body?: unknown, apiKey?: string) {
+  await verify(id);
+  const result = await request(path, {
+    method: !body ? "GET" : path === profilePath ? "PATCH" : "POST",
+    headers: {
+      "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
+      ...(apiKey && { "X-Provider-Key": apiKey }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!result) throw new ConnectionError("Доступ отклонён. Проверьте подключение.");
+  return result as T;
 }
 
 export async function verify(id: string) {
