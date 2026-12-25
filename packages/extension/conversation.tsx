@@ -94,6 +94,13 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
     throw new Error("Ожидаем подтверждения сервера.");
   }
 
+  async function acknowledge(saved: Status, operationId: string, retry?: boolean) {
+    if (!retry) setText("");
+    await clearPending(operationId);
+    // A different device may have advanced the chat since this operation finished.
+    return saved.latest && saved.latest !== saved.turn.operationId;
+  }
+
   async function recover(draft?: Draft) {
     let operationId = draft?.operationId;
     for (let attempt = 0; attempt < 20 && mounted.current; attempt++) {
@@ -106,10 +113,9 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
         return;
       }
       if (operationId) {
-        if (!draft?.retry) setText("");
-        await clearPending(operationId);
+        const stale = await acknowledge(saved, operationId, draft?.retry);
         operationId = undefined;
-        if (saved.latest && saved.latest !== saved.turn.operationId) continue;
+        if (stale) continue;
       }
       setStatus(saved);
       setPartial("");

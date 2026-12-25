@@ -94,7 +94,13 @@ function replay(chat: Chat, op: Operation, turn: Turn | undefined, chatId: strin
 
 async function validateProvider(session: Session, chat: Chat, turn: Turn, providerKey?: string) {
   const invalid = { status: 400, data: { error: "invalid" } };
-  if (!turn.selection) return providerKey === undefined ? undefined : invalid;
+  if (!turn.selection) {
+    const choices = turn.languages ?? chat.languages;
+    if (chat.vacancy && choices && !Object.hasOwn(simulatorLanguages, choices.interview)) {
+      return { status: 400, data: { error: "unsupportedLanguage" } };
+    }
+    return providerKey === undefined ? undefined : invalid;
+  }
   if (!isProviderKey(providerKey)) return invalid;
   const prompt = [session.preferences.instructions, turn.text, turn.selection.model,
     JSON.stringify(chat.vacancy ?? {}), ...chat.messages.map(message => message.text)];
@@ -265,10 +271,6 @@ export async function conversation(session: Session, chatId: string, operationId
   if (record) return replay(chat, JSON.parse(record), turn, chatId);
   if (!turn) return missing;
 
-  const choices = turn.languages ?? chat.languages;
-  if (chat.vacancy && !turn.selection && choices && !Object.hasOwn(simulatorLanguages, choices.interview)) {
-    return { status: 400, data: { error: "unsupportedLanguage" } };
-  }
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
   const profile = turn.selection || chat.vacancy ? await readProfile(session) : undefined;

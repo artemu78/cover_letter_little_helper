@@ -34,7 +34,7 @@ function disclosesFact(text: string, profile: Profile) {
   });
 }
 
-function parseReply(raw: string, key: string, state: Interview, profile: Profile, unresolved: boolean): Reply | undefined {
+function decodeReply(raw: string, key: string) {
   const invalid = new ProviderFailure("incomplete");
   let reply: unknown;
   try {
@@ -44,6 +44,11 @@ function parseReply(raw: string, key: string, state: Interview, profile: Profile
   }
   if (!reply || typeof reply !== "object") throw invalid;
   if (Object.values(reply).some(value => typeof value === "string" && value.includes(key))) throw invalid;
+  return reply;
+}
+
+function parseReply(reply: object, state: Interview, profile: Profile, unresolved: boolean): Reply | undefined {
+  const invalid = new ProviderFailure("incomplete");
   const { requirement, question, assumption, resolved, done } = reply as Partial<Reply> & {
     done?: boolean; resolved?: string;
   };
@@ -136,7 +141,7 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
     const raw = await complete(turn.selection, key!, messages, prompt, async event => {
       if (event.type === "usage") await emit(event);
     });
-    reply = parseReply(raw, key!, state, profile, unresolved);
+    reply = parseReply(decodeReply(raw, key!), state, profile, unresolved);
   } else if (declined && state.current) {
     reply = { requirement: state.current, question: english
       ? "What result can you confirm for this work?"
