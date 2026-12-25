@@ -6,6 +6,8 @@ Parameters:
     Default: x86_64
     AllowedValues: [x86_64, arm64]
 Resources:
+  # Local-only SAM template. Keep logs in the terminal and omit CloudWatch
+  # Log Groups intentionally. Cloud deployment requires a separate template.
   LocalHealth:
     Type: AWS::Serverless::Function
     Properties:
