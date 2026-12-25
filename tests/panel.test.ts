@@ -10,6 +10,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   const token = "b".repeat(96);
   const paths: string[] = [];
   let revoked = false;
+  const turns: import("../packages/contracts/chat.ts").Turn[] = [];
   let redirect = false;
   let wrongTarget = false;
   let conflict = false;
@@ -29,6 +30,23 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
       assert.deepEqual(request.postDataJSON(), { code: "a".repeat(96) });
       if (redirect) return route.fulfill({ status: 307, headers: { location: endpoint + "/redirect" } });
       return route.fulfill({ json: { token } });
+    }
+    if (path.startsWith("/v1/chats/")) {
+      const chatId = path.split("/")[3];
+      if (request.method() === "POST") turns.push(request.postDataJSON());
+      const turn = turns.at(-1)!;
+      const done = turns.length === 2;
+      const events = [
+        { chatId, operationId: turn.operationId, sequence: 0, type: "progress" },
+        { chatId, operationId: turn.operationId, sequence: 1, type: done ? "done" : "error", uncertain: !done },
+      ];
+      if (request.method() === "POST") {
+        return route.fulfill({ contentType: "application/x-ndjson", body: events.map(e => JSON.stringify(e)).join("\n") + "\n" });
+      }
+      return route.fulfill({ json: {
+        events, turn, revision: done ? 3 : 1, calls: turns.length,
+        messages: [{ role: "applicant", text: turn.text }],
+      } });
     }
     assert.equal(path, "/v1/applicant");
     assert.equal(headers.authorization, "Bearer " + token);
@@ -57,6 +75,22 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   await instructions.fill("С примерами");
   await page.getByRole("button", { name: "Сохранить" }).click();
   await page.getByText("Сохранено").waitFor();
+  await page.getByLabel("Сообщение").fill("Опыт разработки");
+  const send = page.getByRole("button", { name: "Отправить" });
+  await send.evaluate(element => {
+    const button = element as HTMLButtonElement;
+    button.click();
+    button.click();
+  });
+  const retry = page.getByRole("button", { name: "Повторить" });
+  await retry.waitFor();
+  assert.equal(turns.length, 1);
+  await retry.click();
+  await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(turns.length, 2);
+  assert.notEqual(turns[1].operationId, turns[0].operationId);
+  assert.equal(turns[1].retryOf, turns[0].operationId);
+  assert.equal(turns[1].text, turns[0].text);
   conflict = true;
   await instructions.fill("Черновик");
   await page.getByRole("button", { name: "Сохранить" }).click();

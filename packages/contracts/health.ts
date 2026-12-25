@@ -1,3 +1,4 @@
+export * from "./chat.ts";
 export const endpoint = "https://127.0.0.1:3443";
 export const healthPath = "/health";
 export const pairPath = "/v1/pair";

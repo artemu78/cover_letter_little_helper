@@ -1,3 +1,4 @@
+import { Conversation } from "./conversation.tsx";
 import { useEffect, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { endpoint, isDeploymentId } from "@helper/contracts";
@@ -93,6 +94,7 @@ function Panel() {
       <button type="submit" disabled={checking}>Сохранить</button>
     </form>}
     <output>{status}</output>
+    {verified && draft && <Conversation key={id} id={id.trim()} token={draft.token} />}
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;
 }
