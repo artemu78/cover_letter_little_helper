@@ -10,6 +10,14 @@ await build({
 });
 
 await build({
+  entryPoints: ["packages/backend/owner.ts"],
+  outfile: "dist/owner/owner.cjs",
+  bundle: true,
+  platform: "node",
+  target: "node22",
+});
+
+await build({
   entryPoints: ["packages/extension/panel.tsx", "packages/extension/worker.ts"],
   outdir: "dist/extension",
   bundle: true,

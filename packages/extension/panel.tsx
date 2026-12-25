@@ -1,42 +1,55 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { endpoint, healthPath, isDeploymentId, isLocalHealth } from "@helper/contracts";
+import { endpoint, isDeploymentId, type Preferences } from "@helper/contracts";
+import { ConnectionError, pair, preferences, savedTarget, verify } from "./connection.ts";
 
 function Panel() {
   const [id, setId] = useState("");
   const [status, setStatus] = useState("");
-  const [checking, setChecking] = useState(false);
+  const [checking, setChecking] = useState(true);
+  const [verified, setVerified] = useState(false);
+  const [settings, setSettings] = useState<Preferences>();
+  const [code, setCode] = useState("");
 
-  async function check(event: FormEvent) {
-    event.preventDefault();
-    const expected = id.trim();
-    if (!isDeploymentId(expected)) {
-      setStatus("Скопируйте идентификатор из терминала, где запущен сервер.");
-      return;
-    }
+  async function connect(target: string, action: "check" | "pair" | "save") {
     setChecking(true);
     setStatus("Проверяем подключение…");
+    if (action === "check") setSettings(undefined);
+    setVerified(false);
     try {
-      const response = await fetch(endpoint + healthPath, {
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!response.ok) throw new Error(`Health check failed with HTTP ${response.status}`);
-      const health: unknown = await response.json();
-      if (!isLocalHealth(health)) {
-        setStatus("Несовместимый сервер. Проверьте режим и версию.");
-      } else if (health.deploymentId !== expected) {
-        setStatus("Идентификатор сервера не совпадает. Проверьте данные в терминале.");
-      } else {
-        setStatus("Подключено");
+      await verify(target);
+      setVerified(true);
+      if (action === "pair") {
+        setCode("");
+        await pair(target, code.trim());
       }
-    } catch {
-      setStatus("Сервер недоступен. Проверьте запуск и доверие к сертификату.");
+      const result = await preferences(target, action === "save" ? settings : undefined);
+      setSettings(result ?? undefined);
+      if (result === null) setStatus("Доступ отклонён. Подключите устройство заново.");
+      else setStatus(action === "save" ? "Сохранено" : "Подключено");
+    } catch (error) {
+      setStatus(error instanceof ConnectionError ? error.message :
+        "Сервер недоступен. Проверьте запуск и доверие к сертификату.");
     } finally {
       setChecking(false);
     }
+  }
+
+  useEffect(() => {
+    void savedTarget().then(target => {
+      setId(target);
+      if (target) return connect(target, "check");
+      setChecking(false);
+    }).catch(() => setStatus("Не удалось открыть хранилище расширения."));
+  }, []);
+
+  function check(event: FormEvent) {
+    event.preventDefault();
+    if (!isDeploymentId(id.trim())) {
+      setStatus("Скопируйте идентификатор из терминала, где запущен сервер.");
+      return;
+    }
+    void connect(id.trim(), "check");
   }
 
   return <>
@@ -50,9 +63,33 @@ function Panel() {
         placeholder="Скопируйте из терминала" onChange={event => {
           setId(event.target.value);
           setStatus("");
+          setVerified(false);
+          setSettings(undefined);
+          setCode("");
         }} />
       <button type="submit" disabled={checking}>Проверить подключение</button>
     </form>
+    {verified && !settings && <form onSubmit={event => {
+      event.preventDefault();
+      void connect(id.trim(), "pair");
+    }}>
+      <label htmlFor="code">Код сопряжения</label>
+      <input id="code" type="password" autoComplete="off" disabled={checking} required
+        value={code} onChange={event => setCode(event.target.value)} />
+      <button disabled={checking}>Подключить устройство</button>
+    </form>}
+    {settings && <form onSubmit={event => {
+      event.preventDefault();
+      void connect(id.trim(), "save");
+    }}>
+      <label htmlFor="instructions">Личные инструкции</label>
+      <textarea id="instructions" rows={4} maxLength={4000} disabled={checking}
+        value={settings.instructions} onChange={event => {
+          setSettings({ ...settings, instructions: event.target.value });
+          setStatus("");
+        }} />
+      <button disabled={checking}>Сохранить</button>
+    </form>}
     <output>{status}</output>
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;

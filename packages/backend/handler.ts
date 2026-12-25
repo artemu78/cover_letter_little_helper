@@ -1,65 +1,75 @@
-import { randomUUID } from "node:crypto";
-import {
-  CreateTableCommand, DynamoDBClient, GetItemCommand, PutItemCommand,
-  ResourceInUseException, ResourceNotFoundException, ConditionalCheckFailedException,
-} from "@aws-sdk/client-dynamodb";
-import { isDeploymentId, type Health } from "@helper/contracts";
+import { db, deploymentId } from "./database.ts";
+import { authorize, redeem } from "./devices.ts";
+import { applicantPath, isPreferences, pairPath, type Health } from "@helper/contracts";
+import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 
-const endpoint = "http://dynamodb:8000";
-if (process.env.DYNAMODB_ENDPOINT !== endpoint) throw new Error("Local DynamoDB required");
-const db = new DynamoDBClient({
-  endpoint,
-  region: "us-east-1",
-  credentials: { accessKeyId: "local", secretAccessKey: "local" },
-  maxAttempts: 1,
-});
-const TableName = "Deployment";
-const Key = { name: { S: "local" } };
-
-async function deploymentId() {
-  const read = new GetItemCommand({ TableName, Key, ConsistentRead: true });
-  let result;
-  try {
-    result = await db.send(read);
-  } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
-    try {
-      await db.send(new CreateTableCommand({
-        TableName,
-        KeySchema: [{ AttributeName: "name", KeyType: "HASH" }],
-        AttributeDefinitions: [{ AttributeName: "name", AttributeType: "S" }],
-        BillingMode: "PAY_PER_REQUEST",
-      }));
-    } catch (error_) {
-      if (!(error_ instanceof ResourceInUseException)) throw error_;
-    }
-  }
-  if (!result?.Item) {
-    try {
-      await db.send(new PutItemCommand({
-        TableName,
-        Item: { ...Key, id: { S: randomUUID() } },
-        ConditionExpression: "attribute_not_exists(#name)",
-        ExpressionAttributeNames: { "#name": "name" },
-      }));
-    } catch (error_) {
-      if (!(error_ instanceof ConditionalCheckFailedException)) throw error_;
-    }
-    result = await db.send(read);
-  }
-  const id = result.Item?.id?.S;
-  if (!isDeploymentId(id)) throw new Error("Invalid deployment");
-  return id;
+interface Request {
+  httpMethod: string;
+  path: string;
+  headers: Record<string, string>;
+  body?: string;
 }
 
-export async function handler() {
-  const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
+const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
+const reply = (statusCode: number, data: unknown) => ({ statusCode, headers, body: JSON.stringify(data) });
+const unauthorized = () => reply(401, { error: "unauthorized" });
+const conflict = () => reply(409, { error: "conflict" });
+
+async function updatePreferences(session: NonNullable<Awaited<ReturnType<typeof authorize>>>, body: unknown) {
+  if (!isPreferences(body)) return reply(400, { error: "invalid" });
+  const { version, instructions } = body;
+  if (version !== session.preferences.version) return conflict();
+  // Rotation or revocation between the read and commit must invalidate the entire write.
+  await db.send(new TransactWriteItemsCommand({
+    TransactItems: [
+      { ConditionCheck: session.access },
+      { Update: {
+        ...session.applicant,
+        ConditionExpression: version === 0 ? "attribute_not_exists(revision)" : "revision = :version",
+        UpdateExpression: "SET revision = :next, instructions = :instructions",
+        ExpressionAttributeValues: {
+          ...(version > 0 && { ":version": { N: String(version) } }),
+          ":next": { N: String(version + 1) }, ":instructions": { S: instructions },
+        },
+      } },
+    ],
+  }));
+  return reply(200, { version: version + 1, instructions });
+}
+
+export async function handler(event: Request) {
   try {
-    const health: Health = {
-      version: 1, mode: "local", deploymentId: await deploymentId(), capabilities: ["health"],
-    };
-    return { statusCode: 200, headers, body: JSON.stringify(health) };
-  } catch {
-    return { statusCode: 503, headers, body: '{"error":"unavailable"}' };
+    const id = await deploymentId();
+    if (event.httpMethod === "GET" && event.path === "/health") {
+      const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health"] };
+      return reply(200, health);
+    }
+    const input = Object.fromEntries(Object.entries(event.headers).map(([key, value]) => [key.toLowerCase(), value]));
+    if (input["x-deployment-id"] !== id) return unauthorized();
+    let body: unknown;
+    try {
+      body = JSON.parse(event.body || "null");
+    } catch {
+      return reply(400, { error: "invalid" });
+    }
+    if (event.httpMethod === "POST" && event.path === pairPath) {
+      const code = body && typeof body === "object" && "code" in body ? body.code : undefined;
+      const token = await redeem(id, code);
+      return token ? reply(200, { token }) : unauthorized();
+    }
+    if (event.path === applicantPath) {
+      const session = await authorize(id, input.authorization);
+      if (!session) return unauthorized();
+      if (event.httpMethod === "GET") return reply(200, session.preferences);
+      if (event.httpMethod === "PATCH") return await updatePreferences(session, body);
+    }
+    return reply(404, { error: "unknown" });
+  } catch (error) {
+    if (error instanceof TransactionCanceledException) {
+      const reasons = error.CancellationReasons;
+      if (reasons?.[0]?.Code === "ConditionalCheckFailed") return unauthorized();
+      if (reasons?.[1]?.Code === "ConditionalCheckFailed") return conflict();
+    }
+    return reply(503, { error: "unavailable" });
   }
 }

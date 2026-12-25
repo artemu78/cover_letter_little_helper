@@ -1,0 +1,86 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { ConditionalCheckFailedException, UpdateItemCommand, TransactGetItemsCommand } from "@aws-sdk/client-dynamodb";
+import { isCredential } from "@helper/contracts";
+import { db, TableName } from "./database.ts";
+
+const secret = () => randomBytes(32).toString("hex");
+const verifier = (value: string) => ({ S: createHash("sha256").update(value).digest("hex") });
+const deviceKey = (deviceId: string) => ({ name: { S: "device#" + deviceId } });
+
+export async function manageDevice(deploymentId: string, action: string, argument: string) {
+  const creating = action === "pair";
+  const deviceId = creating ? randomBytes(16).toString("hex") : argument;
+  if (!/^[a-f0-9]{32}$/.test(deviceId)) throw new Error("Invalid device");
+  const values = { ":id": { S: deploymentId }, ":generation": { S: randomUUID() } };
+  const device = {
+    TableName, Key: deviceKey(deviceId),
+    ConditionExpression: "deploymentId = :id",
+  };
+  if (action === "revoke") {
+    await db.send(new UpdateItemCommand({
+      ...device,
+      UpdateExpression: "SET generation = :generation REMOVE codeHash, expiresAt, tokenHash",
+      ExpressionAttributeValues: values,
+    }));
+    return { deviceId };
+  }
+  const code = deviceId + secret();
+  const expiresAt = Date.now() + 5 * 60_000;
+  await db.send(new UpdateItemCommand({
+    ...device,
+    ConditionExpression: creating ? "attribute_not_exists(#name)" : device.ConditionExpression,
+    UpdateExpression: "SET deploymentId = :id, generation = :generation, codeHash = :code, expiresAt = :expiry" +
+      (creating ? ", deviceLabel = :label" : "") + " REMOVE tokenHash",
+    ExpressionAttributeNames: creating ? { "#name": "name" } : undefined,
+    ExpressionAttributeValues: {
+      ...values, ":code": verifier(code), ":expiry": { N: String(expiresAt) },
+      ...(creating && { ":label": { S: argument } }),
+    },
+  }));
+  return { deviceId, code, expiresAt };
+}
+
+export async function redeem(deploymentId: string, code: unknown) {
+  if (!isCredential(code)) return;
+  const deviceId = code.slice(0, 32);
+  const token = deviceId + secret();
+  try {
+    await db.send(new UpdateItemCommand({
+      TableName, Key: deviceKey(deviceId),
+      ConditionExpression: "deploymentId = :id AND codeHash = :code AND expiresAt > :now",
+      UpdateExpression: "SET tokenHash = :token REMOVE codeHash, expiresAt",
+      ExpressionAttributeValues: {
+        ":id": { S: deploymentId }, ":code": verifier(code), ":now": { N: String(Date.now()) },
+        ":token": verifier(token),
+      },
+    }));
+    return token;
+  } catch (error) {
+    if (!(error instanceof ConditionalCheckFailedException)) throw error;
+  }
+}
+
+export async function authorize(deploymentId: string, authorization: string | undefined) {
+  const token = authorization?.match(/^Bearer ([a-f0-9]{96})$/)?.[1];
+  if (!token) return;
+  const device = { TableName, Key: deviceKey(token.slice(0, 32)) };
+  const applicant = { TableName, Key: { name: { S: "applicant#" + deploymentId } } };
+  const result = await db.send(new TransactGetItemsCommand({
+    TransactItems: [{ Get: device }, { Get: applicant }],
+  }));
+  const record = result.Responses?.[0]?.Item;
+  const hash = verifier(token);
+  if (record?.deploymentId?.S !== deploymentId || !record.generation?.S || record.tokenHash?.S !== hash.S) return;
+  const preferences = result.Responses?.[1]?.Item;
+  return {
+    applicant,
+    preferences: { version: Number(preferences?.revision?.N ?? 0), instructions: preferences?.instructions?.S ?? "" },
+    access: {
+      ...device,
+      ConditionExpression: "deploymentId = :id AND generation = :generation AND tokenHash = :token",
+      ExpressionAttributeValues: {
+        ":id": { S: deploymentId }, ":generation": record.generation, ":token": hash,
+      },
+    },
+  };
+}
