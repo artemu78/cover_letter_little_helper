@@ -2,7 +2,7 @@ import { readProfile, writeProfile } from "./profile-store.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   previewPath, profilePath, approvePath, isProviderKey, isSelection, validText, validId,
-  kinds, levels, exportPath, changedLinks, type Fact, type Profile, type Preview, type Story,
+  kinds, levels, exportPath, changedLinks, factLabels, type Fact, type Profile, type Preview, type Story,
 } from "@helper/contracts";
 import { hasConsent } from "./consent.ts";
 import type { authorize } from "./devices.ts";
@@ -18,11 +18,11 @@ const conflict = { status: 409, data: { error: "conflict" } };
 function proof(session: Session, draft: Omit<Preview, "proof">) {
   const { version, text, facts, stories } = draft;
   const scope = [
-    session.deploymentId, version, text,
-    facts.map(fact => [fact.id, fact.kind, fact.change]),
+    session.deploymentId, version, draft.cvId, text,
+    facts.map(fact => [fact.id, fact.kind, fact.change, fact.original]),
     stories.map(story => [story.id, story.factIds]),
   ];
-  return createHmac("sha256", session.access.ExpressionAttributeValues[":token"].S!)
+  return createHmac("sha256", session.reviewKey)
     .update(JSON.stringify(scope)).digest();
 }
 
@@ -66,9 +66,10 @@ function merge(profile: Profile, draft: Preview): Profile | undefined {
     };
     facts.set(id, fact);
   }
+  if (draft.stories.some(story => changedLinks(story, profile.facts, draft.facts) && story.reviewed !== true)) return;
   const stories = updateStories(profile, [...facts.values()], draft.stories);
   if (!stories) return;
-  return { version: profile.version + 1, cvVersion: profile.cvVersion + 1,
+  return { cvId: draft.cvId, version: profile.version + 1, cvVersion: profile.cvVersion + 1,
     text: draft.text, facts: [...facts.values()], stories };
 }
 
@@ -79,8 +80,7 @@ function updateStories(profile: Profile, facts: Fact[], edits: Story[]) {
     if (!edit || !Array.isArray(edit.factIds) || seen.has(edit.id)) return;
     seen.add(edit.id);
     const previous = stories.get(edit.id);
-    if (previous && changedLinks(previous, profile.facts, facts) &&
-        previous.text === edit.text && edit.reviewed !== true) return;
+    if (previous && changedLinks(previous, profile.facts, facts) && edit.reviewed !== true) return;
     stories.set(edit.id, { id: edit.id, text: edit.text, factIds: edit.factIds });
   }
   if (profile.stories.some(story => !seen.has(story.id) && changedLinks(story, profile.facts, facts))) return;
@@ -104,13 +104,12 @@ function editProfile(profile: Profile, edits: Profile): Profile | undefined {
 
 function markdown(profile: Profile) {
   const escape = (text: string) => text.replace(/([\\`*_[\]<>#|~])/g, "\\$1").replace(/\r?\n/g, "  \n  ");
-  const labels = { employer: "Работодатель", role: "Роль", project: "Проект", skill: "Навык", achievement: "Достижение" };
   const lines = ["# Профиль опыта", "", "## Факты", ""];
   const numbers = new Map(profile.facts.map((fact, index) => [fact.id, index + 1]));
   for (const fact of profile.facts) {
     const role = fact.roleId ? " · Роль №" + numbers.get(fact.roleId) : "";
     const status = fact.confirmed ? "Подтверждён" : "Не подтверждён";
-    lines.push("- " + numbers.get(fact.id) + ". " + labels[fact.kind] + " — " + escape(fact.value) +
+    lines.push("- " + numbers.get(fact.id) + ". " + factLabels[fact.kind] + " — " + escape(fact.value) +
       " · " + fact.disclosure + " · " + status + role);
   }
   lines.push("", "## Профессиональные истории", "");

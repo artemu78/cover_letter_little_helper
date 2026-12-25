@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import {
-  profilePath, previewPath, approvePath, exportPath, providers, levels, changedLinks,
+  profilePath, previewPath, approvePath, exportPath, providers, levels, changedLinks, factLabels,
   type Fact, type Profile, type Preview, type Story, type Proposal,
 } from "@helper/contracts";
 import { ConnectionError, profileRequest, providerRequest, savedModel, type DeviceModel } from "./connection.ts";
 import { extract, storeOriginal } from "./cv.ts";
 
-const labels = { employer: "Работодатель", role: "Роль", project: "Проект", skill: "Навык", achievement: "Достижение" };
 const changes = { addition: "Добавление", change: "Изменение", contradiction: "Противоречие" };
 
 type Draft = Preview | Profile;
@@ -36,7 +35,7 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
     {draft.facts.map((fact, index) => {
       const previous = profile.facts.find(item => item.id === fact.id);
       const proposal = "change" in fact ? fact : undefined;
-      const label = labels[fact.kind] + " " + (index + 1);
+      const label = factLabels[fact.kind] + " " + (index + 1);
       return <div className="fact" key={fact.id}>
         {proposal && profile.version > 0 && <strong>{changes[proposal.change]}</strong>}
         {proposal && previous && <>
@@ -73,7 +72,7 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
     })}
     {draft.stories.length > 0 && <h3>Профессиональные истории</h3>}
     {draft.stories.map((story, index) => {
-      const affected = changedLinks(story, profile.facts, [...facts.values()]);
+      const affected = changedLinks(story, profile.facts, draft.facts);
       return <div key={story.id} className="fact">
         <label>История {index + 1}
           <textarea required maxLength={12000} rows={4} value={story.text}
@@ -128,7 +127,11 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
   }
 
   async function refresh() {
-    load(await profileRequest<Profile>(id, token, profilePath));
+    await navigator.locks.request("cv/" + id, async () => {
+      const saved = await profileRequest<Profile>(id, token, profilePath);
+      load(saved);
+      await storeOriginal(id, undefined, saved.cvId);
+    });
   }
 
   useEffect(() => { void run(refresh); }, [id, token]);
@@ -150,18 +153,19 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
 
   async function save() {
     if (!draft) return;
-    if (!cv) {
+    if (!cv || !("proof" in draft)) {
       load(await profileRequest<Profile>(id, token, profilePath,
         { version: draft.version, facts: draft.facts, stories: draft.stories }));
       setStatus("Профиль сохранён");
       return;
     }
     await navigator.locks.request("cv/" + id, async () => {
+      await storeOriginal(id, { file: cv.file, cvId: draft.cvId });
       const saved = await profileRequest<Profile>(id, token, approvePath, { ...draft, approved: true });
       load(saved);
       setStatus("Профиль сохранён");
       try {
-        await storeOriginal(id, cv.file);
+        await storeOriginal(id, undefined, saved.cvId);
       } catch {
         setStatus("Профиль сохранён. Не удалось сохранить оригинал CV на устройстве.");
       }

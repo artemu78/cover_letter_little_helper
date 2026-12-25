@@ -139,6 +139,8 @@ test("CV preview is editable, stays private until approval and unlocks interview
   draft.facts[0].value = "Старший разработчик";
   draft.facts[0].disclosure = "Private";
   draft.stories[0].text = "Вёл команду";
+  assert.equal((await post("/v1/cv/approve", { ...draft, approved: true })).statusCode, 400);
+  draft.stories[0].reviewed = true;
   assert.equal((await post("/v1/cv/approve", draft)).statusCode, 400);
   const approved = await post("/v1/cv/approve", { ...draft, approved: true });
   assert.equal(approved.statusCode, 200);
@@ -162,7 +164,7 @@ test("replacement needs a decision, preserves omissions and disclosure, and expo
       facts: [
         { id: "lead", kind: "role", value: "Лид", existingId: "dev", change: "contradiction" },
         { id: "skill", kind: "skill", value: "SQL", roleId: "lead" },
-      ], stories: [],
+      ], stories: [{ text: "Руководил командой", factIds: ["lead"] }],
     });
     return new Response("data: " + JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: "stop" }] }) +
       "\n\ndata: [DONE]\n\n");
@@ -183,10 +185,14 @@ test("replacement needs a decision, preserves omissions and disclosure, and expo
   assert.deepEqual(draft.facts.map((fact: {change: string}) => fact.change), ["contradiction", "addition"]);
   const approve = () => api("cv/approve", "POST", { ...draft, approved: true });
   assert.equal((await approve()).status, 400);
+  draft.facts[0].decision = "keep";
+  assert.equal((await approve()).status, 400);
   draft.facts[0].decision = "replace";
   draft.facts[0].disclosure = "Public";
   assert.equal((await approve()).status, 400);
   draft.stories[0].text = "Лид в команде";
+  draft.stories[0].reviewed = true;
+  draft.stories[1].reviewed = true;
   assert.equal((await approve()).status, 200);
   const saved = (await api("profile")).data;
   assert.equal(saved.facts[0].disclosure, "Private");

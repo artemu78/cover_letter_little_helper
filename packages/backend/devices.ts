@@ -76,6 +76,7 @@ export async function authorize(deploymentId: string, authorization: string | un
   const preferences = result.Responses?.[1]?.Item;
   return {
     deploymentId,
+    reviewKey: hash.S,
     applicant,
     preferences: { version: Number(preferences?.revision?.N ?? 0), instructions: preferences?.instructions?.S ?? "" },
     access: {

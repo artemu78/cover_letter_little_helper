@@ -1,4 +1,4 @@
-import { getDocument, GlobalWorkerOptions } from "pdfjs-dist";
+import { getDocument, GlobalWorkerOptions } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { unzipSync } from "fflate";
 import { ConnectionError } from "./connection.ts";
 
@@ -55,7 +55,14 @@ export async function extract(file: File) {
   return text.trim();
 }
 
-export async function storeOriginal(id: string, file: File) {
+interface PendingCV {
+  file: File;
+  cvId: string;
+}
+
+// Keep the approved original until the server confirms the replacement. A panel
+// reopened after a lost response can finish the same local transaction.
+export async function storeOriginal(id: string, pending?: PendingCV, approvedId?: string) {
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open("cv", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("originals");
@@ -65,7 +72,18 @@ export async function storeOriginal(id: string, file: File) {
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction("originals", "readwrite");
-      transaction.objectStore("originals").put(file, id);
+      const store = transaction.objectStore("originals");
+      const key = id + "/pending";
+      if (pending) {
+        store.put(pending, key);
+      } else {
+        const request = store.get(key);
+        request.onsuccess = () => {
+          const staged = request.result as PendingCV | undefined;
+          if (staged && staged.cvId === approvedId) store.put(staged.file, id);
+          store.delete(key);
+        };
+      }
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error);
     });

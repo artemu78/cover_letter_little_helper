@@ -71,8 +71,7 @@ type Emit = (event: Omit<Event, "chatId" | "operationId" | "sequence">) => Promi
 
 function generation(selection: Selection, messages: Message[], instructions: string, prompt?: string) {
   const { provider, model } = selection;
-  const system = prompt ?? ("Помоги соискателю подготовить сопроводительное письмо. Отвечай по-русски, не выдумывай опыт. " +
-    "Учитывай личные инструкции: " + instructions);
+  const system = prompt ?? instructions;
   const budget = prompt ? 8192 : 1024;
   const history = messages.map(({ role, text }) => ({
     role: role === "applicant" ? "user" : "assistant", content: text,

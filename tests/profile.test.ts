@@ -57,9 +57,9 @@ test("Chrome extracts local CVs, cancels a preview and approves one corrected pr
     if (path === "/v1/cv/preview") {
       assert.deepEqual(Object.keys(data).sort(), ["selection", "text", "version"]);
       previews.push(data.text);
-      return route.fulfill({ json: { version: 0, text: data.text, facts: [
-        { id: "a", kind: "role", value: "Разработчик", change: "addition", disclosure: "Private" },
-        { id: "b", kind: "role", value: "Тимлид", change: "addition", disclosure: "Private" },
+      return route.fulfill({ json: { version: 0, proof: "test", cvId: crypto.randomUUID(), text: data.text, facts: [
+        { id: "a", kind: "role", value: "Разработчик", original: { value: "Разработчик" }, change: "addition", disclosure: "Private" },
+        { id: "b", kind: "role", value: "Тимлид", original: { value: "Тимлид" }, change: "addition", disclosure: "Private" },
       ], stories: [{ id: "s", text: "Вёл проект", factIds: ["a", "b"] }] } });
     }
     assert.equal(path, "/v1/cv/approve");
@@ -68,7 +68,8 @@ test("Chrome extracts local CVs, cancels a preview and approves one corrected pr
     assert.equal(req.headers()["x-provider-key"], undefined);
     approved = true;
     saved = { ...data, version: 1, cvVersion: 1,
-      facts: data.facts.map(({ change, ...fact }: { change: string }) => ({ ...fact, confirmed: true, source: "cv" })) };
+      facts: data.facts.map(({ change, original, ...fact }: { change: string; original: unknown }) =>
+        ({ ...fact, confirmed: true, source: "cv" })) };
     return route.fulfill({ json: saved });
   });
   const page = await browser.newPage();
@@ -97,6 +98,7 @@ test("Chrome extracts local CVs, cancels a preview and approves one corrected pr
   await file.setInputFiles(docx);
   await click("Проанализировать CV");
   await page.getByLabel("Роль 1").fill("Ведущий разработчик");
+  await page.getByLabel("Проверил историю с учётом изменений").check();
   await click("Одобрить весь профиль");
   await page.getByLabel("Сообщение").waitFor();
   assert.deepEqual(previews, ["Developer and lead", "Разработчик\nТимлид"]);

@@ -40,6 +40,7 @@ function proposals(candidates: Candidate[], profile: Profile) {
     ids.set(id, target);
     facts.push({
       id: target, kind, value, roleId, source: existing?.source ?? "cv", confirmed: false,
+      original: { value, roleId },
       disclosure: existing?.disclosure ?? "Private",
       change: existing ? candidate.change ?? "change" : "addition",
     });
@@ -65,5 +66,5 @@ export async function analyze(profile: Profile, text: string, selection: Selecti
     return { id: randomUUID(), text, factIds: factIds.map(id => ids.get(id)!) };
   });
   const affected = profile.stories.filter(story => story.factIds.some(id => facts.some(fact => fact.id === id)));
-  return { version: profile.version, text, facts, stories: [...affected, ...stories] };
+  return { cvId: randomUUID(), version: profile.version, text, facts, stories: [...affected, ...stories] };
 }

@@ -7,6 +7,10 @@ export const profilePaths = [profilePath, exportPath, previewPath, approvePath];
 export const kinds = ["employer", "role", "project", "skill", "achievement"] as const;
 export const levels = ["Public", "Ask first", "Private"] as const;
 
+export const factLabels = {
+  employer: "Работодатель", role: "Роль", project: "Проект", skill: "Навык", achievement: "Достижение",
+};
+
 export interface Fact {
   id: string;
   kind: typeof kinds[number];
@@ -26,6 +30,7 @@ export interface Story {
 }
 
 export interface Profile {
+  cvId?: string;
   version: number;
   cvVersion: number;
   text: string;
@@ -34,11 +39,13 @@ export interface Profile {
 }
 
 export interface Proposal extends Fact {
+  original: Pick<Fact, "value" | "roleId">;
   change: "addition" | "change" | "contradiction";
   decision?: "keep" | "replace";
 }
 
 export interface Preview {
+  cvId: string;
   proof: string;
   version: number;
   text: string;
@@ -51,10 +58,15 @@ export const validText = (value: unknown, limit: number): value is string =>
   typeof value === "string" && !!value.trim() && value.length <= limit && !/[a-f0-9]{96}/i.test(value);
 export const validId = (id: unknown): id is string => typeof id === "string" && /^[\w-]{1,64}$/.test(id);
 
-export function changedLinks(story: Story, before: Fact[], after: Fact[]) {
+export function changedLinks(story: Story, before: Fact[], edits: (Fact | Proposal)[]) {
   return story.factIds.some(id => {
+    const next = edits.find(fact => fact.id === id);
+    if (!next) return false;
+    if ("original" in next) {
+      if (next.decision === "keep") return true;
+      if (next.original.value !== next.value || next.original.roleId !== next.roleId) return true;
+    }
     const old = before.find(fact => fact.id === id);
-    const next = after.find(fact => fact.id === id);
-    return old && next && (old.value !== next.value || old.roleId !== next.roleId);
+    return old && (old.value !== next.value || old.roleId !== next.roleId);
   });
 }
