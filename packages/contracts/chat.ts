@@ -14,7 +14,34 @@ export interface Message {
   text: string;
 }
 
+export const sites = ["hh.ru", "linkedin.com", "zarplata.ru"] as const;
+export type Site = typeof sites[number];
+export const validVacancyId = (id: unknown): id is string => typeof id === "string" && /^\d{1,32}$/.test(id);
+
+export type VacancyIdentity = { site: Site; vacancyId: string } | { site?: never; vacancyId?: never };
+
+export type Vacancy = VacancyIdentity & {
+  title: string;
+  employer: string;
+  description: string;
+};
+
+export type ChatSummary = Omit<Vacancy, "description"> & { id: string; expires: number };
+
+export function isVacancy(input: unknown): input is Vacancy {
+  if (!input || typeof input !== "object") return false;
+  const { title, employer, description, site, vacancyId } = input as Vacancy;
+  const fields = [title, employer, description];
+  if (!fields.every(value => typeof value === "string" && value.trim() && !/[a-f0-9]{96}/i.test(value))) return false;
+  if (title.length > 300 || employer.length > 300 || description.length > 30000) return false;
+  if (Object.keys(input).some(key => !["title", "employer", "description", "site", "vacancyId"].includes(key))) return false;
+  return site === undefined ? vacancyId === undefined :
+    sites.includes(site) && validVacancyId(vacancyId);
+}
+
 export interface Chat {
+  vacancy?: Vacancy;
+  latest?: string;
   usage?: Usage & { incomplete: (keyof Usage)[] };
   revision: number;
   messages: Message[];
@@ -41,7 +68,9 @@ export interface Status extends Chat {
   turn: Turn;
 }
 
-export const chatsPath = "/v1/chats/";
+export const chatCollection = "/v1/chats";
+export const chatsPath = chatCollection + "/";
+export const chatDetail = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})$/;
 export const chatRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/(turns|operations\/([a-zA-Z0-9_-]{1,64}))$/;
 export const operationPath = (chatId: string, operationId: string) =>
   chatsPath + chatId + "/operations/" + operationId;

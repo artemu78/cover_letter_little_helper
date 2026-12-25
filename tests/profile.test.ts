@@ -44,6 +44,11 @@ test("Chrome recovers the approved original after a lost response and a stale se
     const path = new URL(req.url()).pathname;
     if (path === "/health") return route.fulfill({ json: { version: 1, mode: "local", deploymentId, capabilities: ["health"] } });
     if (path === "/v1/pair") return route.fulfill({ json: { token: "b".repeat(96) } });
+    if (path === "/v1/chats") {
+      const chat = { id: "one", title: "Тест", employer: "Компания", expires: Date.now() + 86400000 };
+      return route.fulfill({ json: req.method() === "GET" ? [] : chat });
+    }
+    if (path === "/v1/chats/one") return route.fulfill({ json: { revision: 0, messages: [] } });
     if (path === "/v1/applicant") return route.fulfill({ json: { version: 0, instructions: "" } });
     if (path.endsWith("/consent")) return route.fulfill({ json: { approved: true } });
     if (path === "/v1/profile" && req.method() === "GET") return route.fulfill({ json: saved });
@@ -112,6 +117,8 @@ test("Chrome recovers the approved original after a lost response and a stale se
   await second.getByRole("button", { name: "Одобрить весь профиль" }).click();
   await second.getByText(/Профиль изменился/).waitFor();
   await click("Загрузить актуальный профиль");
+  await page.getByLabel("Описание вакансии").fill("Тест");
+  await click("Создать чат");
   await page.getByLabel("Сообщение").waitFor();
   const original = await page.evaluate(async id => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {

@@ -6,12 +6,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
-import { chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
+import { chatCollection, chatDetail, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
 let ready = false;
 const routes = new Map([
+  ["GET " + chatCollection, chatCollection],
+  ["POST " + chatCollection, chatCollection],
   ["GET " + healthPath, healthPath],
   ["POST " + pairPath, pairPath],
   ["GET " + applicantPath, applicantPath],
@@ -26,6 +28,7 @@ const routes = new Map([
 function samPath(method: string, url: string) {
   const provider = providerRoute.exec(url);
   if (provider && (method === "POST" || (method === "GET" && provider[2] === "consent"))) return url;
+  if (method === "GET" && chatDetail.test(url)) return url;
   const route = chatRoute.exec(url);
   if (!route) return routes.get(method + " " + url);
   const chatId = encodeURIComponent(route[1]);
@@ -33,10 +36,16 @@ function samPath(method: string, url: string) {
   if (method === "GET" && route[3]) return operationPath(chatId, encodeURIComponent(route[3]));
 }
 
+function requestLimit(path: string) {
+  if (path === previewPath || path === approvePath || path === profilePath) return 2_000_000;
+  if (path === chatCollection) return 200_000;
+  return 16384;
+}
+
 async function forward(request: IncomingMessage, response: ServerResponse, path: string) {
   const chunks: Buffer[] = [];
   let size = 0;
-  const limit = path === previewPath || path === approvePath || path === profilePath ? 2_000_000 : 16384;
+  const limit = requestLimit(path);
   for await (const chunk of request) {
     size += chunk.length;
     if (size > limit) {

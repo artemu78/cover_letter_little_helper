@@ -1,4 +1,4 @@
-import { Conversation } from "./conversation.tsx";
+import { Navigation } from "./navigation.tsx";
 import { ModelSettings } from "./model.tsx";
 import { ProfileSection } from "./profile.tsx";
 import type { DeviceModel } from "./connection.ts";
@@ -107,8 +107,8 @@ function Panel() {
     {verified && draft && <>
       <ModelSettings key={id} id={id.trim()} token={draft.token} onSelection={setModel} />
       <ProfileSection key={id} id={id.trim()} token={draft.token} model={model} onLoad={setProfile} />
-      {model && !profile?.version ? <p>Одобрите профиль опыта, чтобы начать интервью.</p> :
-        <Conversation key={id} id={id.trim()} token={draft.token} />}
+      {model && !profile?.version && <p>Одобрите профиль опыта, чтобы начать интервью.</p>}
+      <Navigation key={id} id={id.trim()} token={draft.token} ready={!model || !!profile?.version} />
     </>}
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;

@@ -81,6 +81,21 @@ Resources:
           Properties:
             Path: /v1/cv/approve
             Method: POST
+        History:
+          Type: Api
+          Properties:
+            Path: /v1/chats
+            Method: GET
+        CreateChat:
+          Type: Api
+          Properties:
+            Path: /v1/chats
+            Method: POST
+        RestoreChat:
+          Type: Api
+          Properties:
+            Path: /v1/chats/{chatId}
+            Method: GET
         Turn:
           Type: Api
           Properties:

@@ -3,8 +3,11 @@
   "name": "Помощник по сопроводительным письмам",
   "version": "0.1.0",
   "minimum_chrome_version": "116",
-  "permissions": ["sidePanel", "storage"],
-  "host_permissions": ["https://127.0.0.1/*"],
+  "permissions": ["sidePanel", "storage", "scripting"],
+  "host_permissions": [
+    "https://127.0.0.1/*",
+    "https://*.hh.ru/*", "https://*.linkedin.com/*", "https://*.zarplata.ru/*"
+  ],
   "action": { "default_title": "Открыть помощника" },
   "side_panel": { "default_path": "panel.html" },
   "background": { "service_worker": "worker.js" },
