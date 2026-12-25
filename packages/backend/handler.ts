@@ -1,7 +1,9 @@
 import { db, deploymentId } from "./database.ts";
 import { authorize, redeem } from "./devices.ts";
 import { conversation } from "./conversation.ts";
-import { chatRoute, applicantPath, isPreferences, pairPath, type Health } from "@helper/contracts";
+import { chatRoute, applicantPath, isPreferences, pairPath, providerRoute, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { consentKey, hasConsent } from "./consent.ts";
+import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 
 interface Request {
@@ -45,13 +47,44 @@ async function dispatch(event: Request, id: string, authorization: string | unde
     return token ? reply(200, { token }) : unauthorized();
   }
   const route = chatRoute.exec(event.path);
-  if (!route && event.path !== applicantPath) return reply(404, { error: "unknown" });
+  const providerRequest = providerRoute.exec(event.path);
+  if (!route && !providerRequest && event.path !== applicantPath) return reply(404, { error: "unknown" });
   const session = await authorize(id, authorization);
   if (!session) return unauthorized();
+  if (providerRequest) {
+    const [, provider, action] = providerRequest;
+    if (!isProvider(provider)) return reply(404, { error: "unknown" });
+    if (action === "consent" && event.httpMethod === "GET") {
+      return reply(200, { approved: await hasConsent(session, provider) });
+    }
+    if (event.httpMethod !== "POST") return reply(404, { error: "unknown" });
+    if (action === "consent") {
+      if (!body || typeof body !== "object" || !("approved" in body) || body.approved !== true) {
+        return reply(400, { error: "invalid" });
+      }
+      await db.send(new TransactWriteItemsCommand({ TransactItems: [
+        { ConditionCheck: session.access },
+        { Put: { TableName: session.access.TableName, Item: {
+          ...consentKey(session, provider), approved: { BOOL: true },
+        } } },
+      ] }));
+      return reply(200, { approved: true });
+    }
+    const key = event.headers["x-provider-key"];
+    if (!isProviderKey(key)) return reply(400, { error: "invalid" });
+    try {
+      return reply(200, { models: await catalog(provider, key) });
+    } catch (error) {
+      if (error instanceof ProviderFailure && error.failure === "invalidKey") {
+        return reply(422, { error: "invalidKey" });
+      }
+      return reply(502, { error: "catalogUnavailable" });
+    }
+  }
   if (route) {
     if (event.httpMethod !== (route[3] ? "GET" : "POST")) return reply(404, { error: "unknown" });
-    const attempt = event.headers["X-Attempt"] ?? event.headers["x-attempt"];
-    const result = await conversation(session.access, route[1], route[3], body, attempt);
+    const attempt = event.headers["x-attempt"];
+    const result = await conversation(session, route[1], route[3], body, attempt, event.headers["x-provider-key"]);
     return reply(result.status, result.data);
   }
   if (event.httpMethod === "GET") return reply(200, session.preferences);
@@ -74,7 +107,7 @@ export async function handler(event: Request) {
     } catch {
       return reply(400, { error: "invalid" });
     }
-    return await dispatch(event, id, input.authorization, body);
+    return await dispatch({ ...event, headers: input }, id, input.authorization, body);
   } catch (error) {
     if (error instanceof TransactionCanceledException) {
       const reasons = error.CancellationReasons;

@@ -1,6 +1,7 @@
 import {
   applicantPath, endpoint, healthPath, isCredential, isDeploymentId, isLocalHealth,
-  isPreferences, pairPath, type Preferences,
+  isPreferences, pairPath, type Preferences, type Selection, type Model, type Provider, providerPath,
+  isProviderKey, isSelection,
 } from "@helper/contracts";
 
 const storage = chrome.storage.local;
@@ -28,6 +29,7 @@ async function request(path: string, options: RequestInit = {}) {
     signal: AbortSignal.timeout(15000),
   });
   if (response.status === 401 && path !== healthPath) return null;
+  if (response.status === 422) throw new ConnectionError("Проверьте API-ключ провайдера.");
   if (response.status === 409) throw new ConnectionError("Настройки изменились на другом устройстве. Проверьте подключение, чтобы загрузить новую версию.");
   if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
   const body: unknown = await response.json();
@@ -59,6 +61,45 @@ export async function pair(id: string, code: string) {
 export interface Draft {
   settings: Preferences;
   token: string;
+}
+
+export interface DeviceModel extends Selection {
+  apiKey: string;
+}
+
+export const modelKey = (id: string) => key(id) + "/model";
+
+export async function savedModel(id: string): Promise<DeviceModel | undefined> {
+  const saved = (await storage.get(modelKey(id)))[modelKey(id)] as DeviceModel | undefined;
+  if (saved === undefined) return;
+  if (!isSelection({ provider: saved?.provider, model: saved?.model }) || !isProviderKey(saved.apiKey)) {
+    throw new ConnectionError("Проверьте настройки модели.");
+  }
+  return saved;
+}
+
+export async function saveModel(id: string, value: DeviceModel) {
+  await storage.set({ [modelKey(id)]: value });
+}
+
+export async function providerRequest(id: string, token: string, provider: Provider, action: "check" | "approve" | "models", apiKey?: string) {
+  await verify(id);
+  const result = await request(providerPath(provider, action === "models" ? "models" : "consent"), {
+    method: action === "check" ? "GET" : "POST",
+    headers: {
+      "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
+      ...(action === "models" && apiKey && { "X-Provider-Key": apiKey }),
+    },
+    body: action === "approve" ? JSON.stringify({ approved: true }) : undefined,
+  });
+  if (!result) throw new ConnectionError("Доступ отклонён. Проверьте подключение.");
+  if (action === "models" && "models" in result && Array.isArray(result.models)) {
+    return { models: result.models as Model[] };
+  }
+  if (action !== "models" && "approved" in result && typeof result.approved === "boolean") {
+    return { approved: result.approved };
+  }
+  throw new Error("Invalid provider response");
 }
 
 export async function preferences(id: string, draft?: Draft) {
