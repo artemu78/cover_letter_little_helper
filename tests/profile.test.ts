@@ -33,7 +33,7 @@ const docx = {
   })),
 };
 
-test("Chrome extracts local CVs, cancels a preview and approves one corrected profile", async t => {
+test("Chrome recovers the approved original after a lost response and a stale second approval", async t => {
   const { browser, panelUrl } = await launchExtension(t);
   const deploymentId = crypto.randomUUID();
   const previews: string[] = [];
@@ -64,13 +64,14 @@ test("Chrome extracts local CVs, cancels a preview and approves one corrected pr
     }
     assert.equal(path, "/v1/cv/approve");
     assert.equal(data.approved, true);
+    if (approved) return route.fulfill({ status: 409, json: { error: "conflict" } });
     assert.equal(data.facts[0].value, "Ведущий разработчик");
     assert.equal(req.headers()["x-provider-key"], undefined);
     approved = true;
     saved = { ...data, version: 1, cvVersion: 1,
       facts: data.facts.map(({ change, original, ...fact }: { change: string; original: unknown }) =>
         ({ ...fact, confirmed: true, source: "cv" })) };
-    return route.fulfill({ json: saved });
+    return route.abort("connectionreset");
   });
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
@@ -99,11 +100,36 @@ test("Chrome extracts local CVs, cancels a preview and approves one corrected pr
   await click("Проанализировать CV");
   await page.getByLabel("Роль 1").fill("Ведущий разработчик");
   await page.getByLabel("Проверил историю с учётом изменений").check();
+  const second = await browser.newPage();
+  await second.goto(panelUrl);
+  await second.getByLabel("CV (PDF или DOCX)").setInputFiles(pdf("Other CV"));
+  await second.getByRole("button", { name: "Проанализировать CV" }).click();
+  await second.getByText("Вёл проект").waitFor();
   await click("Одобрить весь профиль");
-  await page.getByLabel("Сообщение").waitFor();
-  assert.deepEqual(previews, ["Developer and lead", "Разработчик\nТимлид"]);
+  await page.getByText(/Не удалось выполнить операцию/).waitFor();
+  assert.deepEqual(previews, ["Developer and lead", "Разработчик\nТимлид", "Other CV"]);
   assert.ok(approved);
-  await page.getByText("Профиль сохранён").waitFor();
+  await second.getByRole("button", { name: "Одобрить весь профиль" }).click();
+  await second.getByText(/Профиль изменился/).waitFor();
+  await click("Загрузить актуальный профиль");
+  await page.getByLabel("Сообщение").waitFor();
+  const original = await page.evaluate(async id => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("cv");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const store = database.transaction("originals").objectStore("originals");
+    const request = store.get(id);
+    const file = await new Promise<File>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+    return { name: file.name, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) };
+  }, deploymentId);
+  assert.equal(original.name, docx.name);
+  assert.deepEqual(Buffer.from(original.bytes), docx.buffer);
   await page.reload();
   await click("Посмотреть и изменить профиль");
   assert.equal(await page.getByLabel("Роль 1").inputValue(), "Ведущий разработчик");

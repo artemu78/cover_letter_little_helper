@@ -5,7 +5,7 @@ import {
   kinds, levels, exportPath, changedLinks, factLabels, type Fact, type Profile, type Preview, type Story,
 } from "@helper/contracts";
 import { hasConsent } from "./consent.ts";
-import type { authorize } from "./devices.ts";
+import { previewKey, type authorize } from "./devices.ts";
 import { analyze } from "./analysis.ts";
 import { ProviderFailure } from "./providers.ts";
 
@@ -15,22 +15,22 @@ const conflict = { status: 409, data: { error: "conflict" } };
 
 // Keep unapproved CVs out of DynamoDB. Bind the review to this device and its original base,
 // while leaving the values, disclosures on new facts and story wording editable.
-function proof(session: Session, draft: Omit<Preview, "proof">) {
+function proof(session: Session, key: string, draft: Omit<Preview, "proof">) {
   const { version, text, facts, stories } = draft;
   const scope = [
     session.deploymentId, version, draft.cvId, text,
     facts.map(fact => [fact.id, fact.kind, fact.change, fact.original]),
     stories.map(story => [story.id, story.factIds]),
   ];
-  return createHmac("sha256", session.reviewKey)
+  return createHmac("sha256", key)
     .update(JSON.stringify(scope)).digest();
 }
 
 function reviewed(session: Session, draft: Preview) {
-  if (!Array.isArray(draft.facts) || !Array.isArray(draft.stories) ||
+  if (!session.reviewKey || !Array.isArray(draft.facts) || !Array.isArray(draft.stories) ||
       !draft.facts.every(Boolean) || !draft.stories.every(Boolean) ||
       typeof draft.proof !== "string" || !/^[a-f0-9]{64}$/.test(draft.proof)) return false;
-  return timingSafeEqual(proof(session, draft), Buffer.from(draft.proof, "hex"));
+  return timingSafeEqual(proof(session, session.reviewKey, draft), Buffer.from(draft.proof, "hex"));
 }
 
 function validProfile(profile: Profile) {
@@ -142,7 +142,8 @@ async function preview(session: Session, profile: Profile, body: unknown, key?: 
   if (JSON.stringify(profile).includes(key)) return invalid;
   try {
     const draft = await analyze(profile, input.text, input.selection, key);
-    return { status: 200, data: { ...draft, proof: proof(session, draft).toString("hex") } };
+    const signingKey = await previewKey(session);
+    return { status: 200, data: { ...draft, proof: proof(session, signingKey, draft).toString("hex") } };
   } catch (error) {
     if (error instanceof ProviderFailure && error.failure === "invalidKey") {
       return { status: 422, data: { error: "invalidKey" } };

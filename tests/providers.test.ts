@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import {
-  DynamoDBClient, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
+  DynamoDBClient, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, UpdateItemCommand,
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { launchExtension } from "./browser.ts";
@@ -75,6 +75,11 @@ function services(t: TestContext, response = stream, withProfile = true) {
   const read = (Key: Item) => ({ Item: records.get(Key.name.S!) });
   t.mock.method(DynamoDBClient.prototype, "send", async (command: unknown) => {
     if (command instanceof GetItemCommand) return read(command.input.Key!);
+    if (command instanceof UpdateItemCommand) {
+      const device = read(command.input.Key!).Item!;
+      device.reviewKey ??= command.input.ExpressionAttributeValues![":key"];
+      return { Attributes: { reviewKey: device.reviewKey } };
+    }
     if (command instanceof TransactGetItemsCommand) {
       return { Responses: command.input.TransactItems!.map(item => read(item.Get!.Key!)) };
     }
@@ -113,6 +118,21 @@ test("CV analysis and interviews require consent and an approved profile respect
   await post("/v1/providers/openai/consent", { approved: true });
   const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт", selection };
   assert.equal((await post("/v1/chats/one/turns", turn)).statusCode, 403);
+  assert.equal(calls.length, 0);
+});
+
+test("A paired device cannot approve a CV signed with its bearer credential", async t => {
+  const calls = services(t, stream, false);
+  const fact = { id: "dev", kind: "role", change: "addition", original: { value: "Разработчик" },
+    value: "Разработчик", disclosure: "Private" };
+  const draft = { version: 0, cvId: crypto.randomUUID(), text: "Опыт", facts: [fact], stories: [], approved: true };
+  const scope = [deploymentId, draft.version, draft.cvId, draft.text, [[fact.id, fact.kind, fact.change, fact.original]], []];
+  const key = createHash("sha256").update(token).digest("hex");
+  const proof = createHmac("sha256", key).update(JSON.stringify(scope)).digest("hex");
+  const result = await handler({ httpMethod: "POST", path: "/v1/cv/approve", headers, body: JSON.stringify({ ...draft, proof }) });
+  assert.equal(result.statusCode, 409);
+  const profile = await handler({ httpMethod: "GET", headers, path: "/v1/profile" });
+  assert.equal(JSON.parse(profile.body).version, 0);
   assert.equal(calls.length, 0);
 });
 

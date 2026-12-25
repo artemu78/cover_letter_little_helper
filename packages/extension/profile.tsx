@@ -130,7 +130,7 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
     await navigator.locks.request("cv/" + id, async () => {
       const saved = await profileRequest<Profile>(id, token, profilePath);
       load(saved);
-      await storeOriginal(id, undefined, saved.cvId);
+      await storeOriginal(id, saved);
     });
   }
 
@@ -160,12 +160,12 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
       return;
     }
     await navigator.locks.request("cv/" + id, async () => {
-      await storeOriginal(id, { file: cv.file, cvId: draft.cvId });
+      await storeOriginal(id, { file: cv.file, cvId: draft.cvId, version: draft.version });
       const saved = await profileRequest<Profile>(id, token, approvePath, { ...draft, approved: true });
       load(saved);
       setStatus("Профиль сохранён");
       try {
-        await storeOriginal(id, undefined, saved.cvId);
+        await storeOriginal(id, saved);
       } catch {
         setStatus("Профиль сохранён. Не удалось сохранить оригинал CV на устройстве.");
       }
