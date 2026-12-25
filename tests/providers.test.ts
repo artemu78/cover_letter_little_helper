@@ -23,25 +23,30 @@ const targets = {
   routerai: "https://routerai.ru/api/v1",
 };
 
-function stream(url: string) {
-  const frames = url.includes("anthropic") ? [
+function streamFrames(url: string) {
+  if (url.includes("anthropic")) return [
     { type: "message_start", message: { usage: { input_tokens: 8, cache_read_input_tokens: 2 } } },
     { type: "content_block_delta", delta: { type: "text_delta", text: "При" } },
     { type: "content_block_delta", delta: { type: "text_delta", text: "вет" } },
     { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } },
     { type: "message_stop" },
-  ] : url.includes("googleapis") ? [
+  ];
+  if (url.includes("googleapis")) return [
     { candidates: [{ content: { parts: [{ text: "При" }] } }] },
     { candidates: [{ content: { parts: [{ text: "вет" }] }, finishReason: "STOP" }],
       usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, cachedContentTokenCount: 2 } },
-  ] : [
+  ];
+  return [
     { choices: [{ delta: { content: "При" } }] },
     { choices: [{ delta: { content: "вет" }, finish_reason: "stop" }] },
     { choices: [], usage: { prompt_tokens: 10, completion_tokens: 3,
       ...(url.includes("deepseek") ? { prompt_cache_hit_tokens: 2 } : { prompt_tokens_details: { cached_tokens: 2 } }) } },
     "[DONE]",
   ];
-  const bytes = Buffer.from(frames.map(frame => "data: " + (typeof frame === "string" ? frame : JSON.stringify(frame)) + "\r\n\r\n").join(""));
+}
+
+function stream(url: string) {
+  const bytes = Buffer.from(streamFrames(url).map(frame => "data: " + (typeof frame === "string" ? frame : JSON.stringify(frame)) + "\r\n\r\n").join(""));
   return new Response(new ReadableStream({
     start(controller) {
       for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.subarray(i, i + 7));
@@ -164,8 +169,10 @@ test("six providers stream into one chat, preserve history and report cumulative
     const count = revision / 2;
     assert.equal(calls.length, count);
     const request = calls.at(-1)!;
-    assert.equal(request.url, base + (provider === "gemini" ? "/models/" + model + ":streamGenerateContent?alt=sse" :
-      provider === "anthropic" ? "/messages" : "/chat/completions"));
+    let path = "/chat/completions";
+    if (provider === "gemini") path = "/models/" + model + ":streamGenerateContent?alt=sse";
+    if (provider === "anthropic") path = "/messages";
+    assert.equal(request.url, base + path);
     const credential = request.headers.get("x-goog-api-key") ?? request.headers.get("x-api-key") ??
       request.headers.get("authorization")?.replace("Bearer ", "");
     assert.equal(credential, key);

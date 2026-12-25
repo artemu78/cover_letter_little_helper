@@ -1,4 +1,4 @@
-import { TransactGetItemsCommand, TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
+import { TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
 import { isSelection, isProviderKey, type Chat, type Event, type Message, type Turn } from "@helper/contracts";
@@ -65,96 +65,99 @@ function parseTurn(body: unknown): Turn | undefined {
 }
 
 const key = (name: string) => ({ name: { S: name } });
+const operationKey = (chatId: string, id: string) => key("operation#" + chatId + "#" + id);
 const conflict = { status: 409, data: { error: "conflict" } };
 const missing = { status: 404, data: { error: "unknown" } };
 const terminal = (op: Operation) => ["done", "error"].includes(op.events.at(-1)!.type);
 const uncertain = { type: "error", uncertain: true } as const;
 
-export async function conversation(session: Session, chatId: string, operationId: string | undefined, body: unknown,
-  attempt: string, providerKey?: string) {
-  const { access, preferences: { instructions } } = session;
-  const turn = operationId ? undefined : parseTurn(body);
-  const id = operationId ?? turn?.operationId;
-  if (!id) return { status: 400, data: { error: "invalid" } };
-  const chatKey = key("chat#" + chatId);
-  const opKey = key("operation#" + chatId + "#" + id);
-  const result = await db.send(new TransactGetItemsCommand({
-    TransactItems: [chatKey, opKey].map(Key => ({ Get: { TableName, Key } })),
-  }));
-  const [snapshot, record] = result.Responses!.map(row => row.Item?.data.S);
-  const now = Date.now();
-  const chat: Chat = snapshot ? JSON.parse(snapshot) : { revision: 0, calls: 0, messages: [], expires: 0 };
-  if (snapshot && chat.expires <= now) return { status: 410, data: { error: "expired" } };
+function replay(chat: Chat, op: Operation, turn: Turn | undefined, chatId: string) {
+  if (turn && JSON.stringify(op.turn) !== JSON.stringify(turn)) return conflict;
+  if (!terminal(op) && op.lease <= Date.now()) {
+    op.events.push({ chatId, operationId: op.turn.operationId, sequence: op.events.length, ...uncertain });
+  }
+  if (turn) return { status: terminal(op) ? 200 : 202, data: op.events };
+  return { status: 200, data: { ...chat, attempt: op.attempt, turn: op.turn, events: op.events } };
+}
 
-  function event(update: Update, sequence: number): Event {
-    return { chatId, operationId: id!, sequence, ...update };
+async function validateProvider(session: Session, chat: Chat, turn: Turn, providerKey?: string) {
+  const invalid = { status: 400, data: { error: "invalid" } };
+  if (!turn.selection) return providerKey === undefined ? undefined : invalid;
+  if (!isProviderKey(providerKey)) return invalid;
+  const prompt = [session.preferences.instructions, turn.text, turn.selection.model, ...chat.messages.map(message => message.text)];
+  if (prompt.some(value => value.includes(providerKey) || /[a-f0-9]{96}/i.test(value))) return invalid;
+  if (!await hasConsent(session, turn.selection.provider)) {
+    return { status: 403, data: { error: "consentRequired" } };
   }
-  if (record) {
-    const op: Operation = JSON.parse(record);
-    if (turn && JSON.stringify(op.turn) !== JSON.stringify(turn)) return conflict;
-    if (!terminal(op) && op.lease <= now) {
-      op.events.push(event(uncertain, op.events.length));
-    }
-    if (turn) return { status: terminal(op) ? 200 : 202, data: op.events };
-    return { status: 200, data: { ...chat, attempt: op.attempt, turn: op.turn, events: op.events } };
-  }
-  if (!turn) return missing;
-  if (turn.selection) {
-    const prompt = [instructions, turn.text, turn.selection.model, ...chat.messages.map(message => message.text)];
-    if (!isProviderKey(providerKey) || prompt.some(value => value.includes(providerKey) || /[a-f0-9]{96}/i.test(value))) {
-      return { status: 400, data: { error: "invalid" } };
-    }
-    if (!await hasConsent(session, turn.selection.provider)) {
-      return { status: 403, data: { error: "consentRequired" } };
-    }
-  } else if (providerKey !== undefined) return { status: 400, data: { error: "invalid" } };
-  if (chat.revision !== turn.expectedRevision || chat.messages.length >= 40) return conflict;
-  if (turn.action === "retry") {
-    if (!chat.active || chat.active !== turn.retryOf || chat.messages.at(-1)?.text !== turn.text) return conflict;
-    const previous = await readOperation(chatId, chat.active);
-    if (previous.lease > now && !terminal(previous)) return conflict;
-  } else {
-    if (chat.active) return conflict;
-    chat.messages.push({ role: "applicant", text: turn.text });
-  }
+}
+
+async function canStart(chatId: string, chat: Chat, turn: Turn, now: number) {
+  if (chat.revision !== turn.expectedRevision || chat.messages.length >= 40) return false;
+  if (turn.action === "answer") return !chat.active;
+  if (!chat.active || chat.active !== turn.retryOf || chat.messages.at(-1)?.text !== turn.text) return false;
+  const previous = await readOperation(chatId, chat.active);
+  return previous.lease <= now || terminal(previous);
+}
+
+function putChat(chatId: string, chat: Chat, revision: number) {
+  return { Put: {
+    TableName, Item: {
+      ...key("chat#" + chatId), data: { S: JSON.stringify(chat) },
+      revision: { N: String(chat.revision) }, expires: { N: String(chat.expires) },
+    },
+    ConditionExpression: revision ? "revision = :revision AND expires > :now" : "attribute_not_exists(revision)",
+    ExpressionAttributeValues: revision ? { ":revision": { N: String(revision) }, ":now": { N: String(Date.now()) } } : undefined,
+  } };
+}
+
+function operationItem(chatId: string, op: Operation) {
+  return {
+    ...operationKey(chatId, op.turn.operationId),
+    data: { S: JSON.stringify(op) }, count: { N: String(op.events.length) },
+  };
+}
+
+async function startOperation(session: Session, chatId: string, chat: Chat, turn: Turn, attempt: string, now: number) {
+  if (turn.action === "answer") chat.messages.push({ role: "applicant", text: turn.text });
   chat.revision++;
-  chat.active = id;
+  chat.active = turn.operationId;
   chat.expires = now + 86400000;
   chat.calls++;
   const op: Operation = {
-    turn, attempt, lease: now + 15000, events: [event({ type: "progress" }, 0)],
+    turn, attempt, lease: now + 15000,
+    events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
   };
-  const item = (value: Operation) => ({
-    ...opKey, data: { S: JSON.stringify(value) }, count: { N: String(value.events.length) },
-  });
-  const putChat = (revision: number) => ({ Put: {
-    TableName, Item: { ...chatKey, data: { S: JSON.stringify(chat) }, revision: { N: String(chat.revision) }, expires: { N: String(chat.expires) } },
-    ConditionExpression: revision ? "revision = :revision AND expires > :now" : "attribute_not_exists(revision)",
-    ExpressionAttributeValues: revision ? { ":revision": { N: String(revision) }, ":now": { N: String(Date.now()) } } : undefined,
-  } });
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: access }, putChat(turn.expectedRevision),
+    { ConditionCheck: session.access }, putChat(chatId, chat, turn.expectedRevision),
     { Put: {
-      TableName, Item: item(op), ConditionExpression: "attribute_not_exists(#key)",
+      TableName, Item: operationItem(chatId, op), ConditionExpression: "attribute_not_exists(#key)",
       ExpressionAttributeNames: { "#key": "name" },
     } },
   ] }));
+  return op;
+}
 
+async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, providerKey?: string) {
+  const { turn } = op;
   async function emit(update: Update) {
     const sequence = op.events.length;
     if (Date.now() >= op.lease) throw new Error("Expired lease");
-    const next = { ...op, events: [...op.events, event(update, sequence)] };
-    await db.send(new TransactWriteItemsCommand({ TransactItems: [
-      { ConditionCheck: access },
-      { Put: { TableName, Item: item(next), ConditionExpression: "#count = :count",
+    const event = { chatId, operationId: turn.operationId, sequence, ...update };
+    const next = { ...op, events: [...op.events, event] };
+    const writes: TransactWriteItem[] = [
+      { ConditionCheck: session.access },
+      { Put: { TableName, Item: operationItem(chatId, next), ConditionExpression: "#count = :count",
         ExpressionAttributeNames: { "#count": "count" }, ExpressionAttributeValues: { ":count": { N: String(sequence) } } } },
-      ...(update.type === "done" ? [putChat(chat.revision - 1)] :
-        update.type === "error" && turn!.selection ? [putChat(chat.revision)] : []),
-    ] }));
+    ];
+    // Commit the final event and any chat changes together, including usage on failure.
+    if (update.type === "done") writes.push(putChat(chatId, chat, chat.revision - 1));
+    if (update.type === "error" && turn.selection) writes.push(putChat(chatId, chat, chat.revision));
+    await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
     op.events = next.events;
   }
+
   const generate = (messages: Message[]) => turn.selection
-    ? complete(turn.selection, providerKey!, messages, instructions, emit)
+    ? complete(turn.selection, providerKey!, messages, session.preferences.instructions, emit)
     : simulate(messages, emit);
   let failure: Update | undefined;
   try {
@@ -172,9 +175,33 @@ export async function conversation(session: Session, chatId: string, operationId
   return { status: 200, data: op.events };
 }
 
+export async function conversation(session: Session, chatId: string, operationId: string | undefined, body: unknown,
+  attempt: string, providerKey?: string) {
+  const turn = operationId ? undefined : parseTurn(body);
+  const id = operationId ?? turn?.operationId;
+  if (!id) return { status: 400, data: { error: "invalid" } };
+  const chatKey = key("chat#" + chatId);
+  const opKey = operationKey(chatId, id);
+  const result = await db.send(new TransactGetItemsCommand({
+    TransactItems: [chatKey, opKey].map(Key => ({ Get: { TableName, Key } })),
+  }));
+  const [snapshot, record] = result.Responses!.map(row => row.Item?.data.S);
+  const now = Date.now();
+  const chat: Chat = snapshot ? JSON.parse(snapshot) : { revision: 0, calls: 0, messages: [], expires: 0 };
+  if (snapshot && chat.expires <= now) return { status: 410, data: { error: "expired" } };
+  if (record) return replay(chat, JSON.parse(record), turn, chatId);
+  if (!turn) return missing;
+
+  const rejected = await validateProvider(session, chat, turn, providerKey);
+  if (rejected) return rejected;
+  if (!await canStart(chatId, chat, turn, now)) return conflict;
+  const op = await startOperation(session, chatId, chat, turn, attempt, now);
+  return runOperation(session, chatId, chat, op, providerKey);
+}
+
 async function readOperation(chatId: string, id: string): Promise<Operation> {
   const result = await db.send(new TransactGetItemsCommand({
-    TransactItems: [{ Get: { TableName, Key: key("operation#" + chatId + "#" + id) } }],
+    TransactItems: [{ Get: { TableName, Key: operationKey(chatId, id) } }],
   }));
   return JSON.parse(result.Responses![0].Item!.data.S!);
 }

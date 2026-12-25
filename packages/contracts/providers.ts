@@ -37,7 +37,7 @@ export function isSelection(value: unknown): value is Selection {
   if (!value || typeof value !== "object") return false;
   const { provider, model } = value as Selection;
   return Object.keys(value).length === 2 && isProvider(provider) && typeof model === "string" &&
-    /^[\w][\w.:/-]{0,255}$/.test(model) && !model.includes("..") &&
+    /^\w[\w.:/-]{0,255}$/.test(model) && !model.includes("..") &&
     (provider !== "gemini" || /^[\w.-]+$/.test(model)) &&
     !/^(?:openrouter|routerai)\/auto(?:$|:)/i.test(model) && !/[a-f0-9]{96}/i.test(model);
 }

@@ -10,7 +10,7 @@ function limits(model: Model) {
   ].filter(Boolean).join(" · ");
 }
 
-export function ModelSettings({ id, token }: { id: string; token: string }) {
+export function ModelSettings({ id, token }: Readonly<{ id: string; token: string }>) {
   const [active, setActive] = useState<DeviceModel>();
   const [provider, setProvider] = useState<Provider | "">("");
   const [model, setModel] = useState("");

@@ -172,10 +172,48 @@ function safeEnd(text: string, key: string) {
   return text.length;
 }
 
-export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit) {
+interface StreamFrame {
+  delta?: string;
+  finish?: string;
+  ended?: boolean;
+  usage?: Record<string, unknown>;
+}
+
+function parseFrame(selection: Selection, frame: string): StreamFrame {
   const { provider } = selection;
+  const data = JSON.parse(frame);
+  if (data.error || data.type === "error") throw new ProviderFailure("provider");
+  if (!matchesModel(selection, data.model ?? data.message?.model ?? data.modelVersion)) {
+    throw new ProviderFailure("provider");
+  }
+
+  if (provider === "anthropic") {
+    switch (data.type) {
+      case "message_start": return { usage: data.message.usage };
+      case "content_block_delta": return { delta: data.delta.type === "text_delta" ? data.delta.text : undefined };
+      case "message_delta": return { finish: data.delta.stop_reason, usage: data.usage };
+      case "message_stop": return { ended: true };
+      default: return {};
+    }
+  }
+  if (provider === "gemini") {
+    const candidate = data.candidates?.[0];
+    const delta = candidate?.content?.parts?.filter((part: { thought?: boolean }) => !part.thought)
+      .map((part: { text?: string }) => part.text).join("");
+    return { delta, finish: candidate?.finishReason, usage: data.usageMetadata };
+  }
+  const choice = data.choices?.[0];
+  return { delta: choice?.delta?.content, finish: choice?.finish_reason, usage: data.usage };
+}
+
+function completed(provider: Provider, ended: boolean, finish?: string) {
+  if (provider === "gemini") return finish === "STOP";
+  return ended && ["stop", "STOP", "end_turn", "stop_sequence"].includes(finish ?? "");
+}
+
+export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit) {
   const { path, body } = generation(selection, messages, instructions);
-  const response = await request(provider, key, path, body);
+  const response = await request(selection.provider, key, path, body);
   let text = "";
   let finish: string | undefined;
   let ended = false;
@@ -185,39 +223,18 @@ export async function complete(selection: Selection, key: string, messages: Mess
   try {
     for await (const frame of frames(response)) {
       if (frame === "[DONE]") {
-        if (provider !== "anthropic" && provider !== "gemini") ended = true;
+        ended = selection.provider !== "anthropic" && selection.provider !== "gemini";
         break;
       }
-      const data = JSON.parse(frame);
-      if (data.error || data.type === "error") throw new ProviderFailure("provider");
-      if (!matchesModel(selection, data.model ?? data.message?.model ?? data.modelVersion)) {
-        throw new ProviderFailure("provider");
+      const update = parseFrame(selection, frame);
+      finish = update.finish ?? finish;
+      ended = update.ended ?? ended;
+      usage = { ...usage, ...update.usage };
+      if (!update.delta) continue;
+      if (typeof update.delta !== "string" || text.length + update.delta.length > 16000) {
+        throw new ProviderFailure("incomplete");
       }
-      let delta: string | undefined;
-      if (provider === "anthropic") {
-        if (data.type === "message_start") usage = data.message.usage ?? {};
-        if (data.type === "content_block_delta" && data.delta.type === "text_delta") delta = data.delta.text;
-        if (data.type === "message_delta") {
-          finish = data.delta.stop_reason;
-          usage = { ...usage, ...data.usage };
-        }
-        if (data.type === "message_stop") ended = true;
-      } else if (provider === "gemini") {
-        const candidate = data.candidates?.[0];
-        delta = candidate?.content?.parts?.filter((part: { thought?: boolean }) => !part.thought)
-          .map((part: { text?: string }) => part.text).join("");
-        finish = candidate?.finishReason ?? finish;
-        ended = finish === "STOP";
-        usage = { ...usage, ...data.usageMetadata };
-      } else {
-        const choice = data.choices?.[0];
-        delta = choice?.delta?.content;
-        finish = choice?.finish_reason ?? finish;
-        usage = { ...usage, ...data.usage };
-      }
-      if (!delta) continue;
-      if (typeof delta !== "string" || text.length + delta.length > 16000) throw new ProviderFailure("incomplete");
-      text += delta;
+      text += update.delta;
       const end = safeEnd(text, key);
       // Bound the number of DynamoDB writes for token-at-a-time streams.
       if (end > sent && (!sent || Date.now() - last >= 100)) {
@@ -228,9 +245,9 @@ export async function complete(selection: Selection, key: string, messages: Mess
     }
     if (sent < text.length) await emit({ type: "delta", text: text.slice(sent) });
   } finally {
-    await emit({ type: "usage", usage: reported(provider, usage) });
+    await emit({ type: "usage", usage: reported(selection.provider, usage) });
   }
-  if (!ended || !text.trim() || !["stop", "STOP", "end_turn", "stop_sequence"].includes(finish ?? "")) {
+  if (!text.trim() || !completed(selection.provider, ended, finish)) {
     throw new ProviderFailure("incomplete");
   }
   return text;
