@@ -11,6 +11,8 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   const paths: string[] = [];
   let revoked = false;
   const turns: import("../packages/contracts/chat.ts").Turn[] = [];
+  let missingStatus = 6;
+  let rejectTurn = false;
   let redirect = false;
   let wrongTarget = false;
   let conflict = false;
@@ -38,9 +40,16 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
     if (path === "/v1/chats/one" && !turns.length) return route.fulfill({ json: { revision: 0, messages: [] } });
     if (path.startsWith("/v1/chats/")) {
       const chatId = path.split("/")[3];
+      if (request.method() === "POST" && rejectTurn) {
+        return route.fulfill({ status: 409, json: { error: "conflict" } });
+      }
       if (request.method() === "POST") turns.push(request.postDataJSON());
+      if (path.includes("/operations/") && missingStatus > 0) {
+        missingStatus--;
+        return route.fulfill({ status: 404, json: { error: "unknown" } });
+      }
       const turn = turns.at(-1)!;
-      const done = turns.length === 2;
+      const done = turn.action === "retry";
       const events = [
         { chatId, operationId: turn.operationId, sequence: 0, type: "progress" },
         { chatId, operationId: turn.operationId, sequence: 1, type: done ? "done" : "error", uncertain: !done },
@@ -90,8 +99,18 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
     button.click();
     button.click();
   });
+  const checkStatus = page.getByRole("button", { name: "Проверить статус" });
+  await checkStatus.waitFor();
+  assert.equal(missingStatus, 3);
+  await page.reload();
+  await checkStatus.waitFor();
+  assert.equal(missingStatus, 0);
+  assert.equal(turns.length, 1);
+  await checkStatus.click();
   const retry = page.getByRole("button", { name: "Повторить" });
   await retry.waitFor();
+  const operation = "/v1/chats/one/operations/" + turns[0].operationId;
+  assert.equal(paths.filter(path => path === operation).length, 7);
   assert.equal(turns.length, 1);
   await retry.click();
   await page.getByText("Ответ сохранён").waitFor();
@@ -99,6 +118,24 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   assert.notEqual(turns[1].operationId, turns[0].operationId);
   assert.equal(turns[1].retryOf, turns[0].operationId);
   assert.equal(turns[1].text, turns[0].text);
+  const message = page.getByLabel("Сообщение");
+  assert.equal(await message.inputValue(), "");
+  await message.fill("Мой черновик");
+  // Another panel submitted a turn that failed while this draft was open.
+  turns.push({ action: "answer", text: "Другой ответ", operationId: "other", expectedRevision: 3 });
+  await page.reload();
+  await retry.click();
+  await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(turns[3].retryOf, "other");
+  assert.equal(await message.inputValue(), "Мой черновик");
+  await page.reload();
+  await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(await message.inputValue(), "Мой черновик");
+  rejectTurn = true;
+  await send.click();
+  await checkStatus.click();
+  await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(await message.inputValue(), "Мой черновик");
   conflict = true;
   await instructions.fill("Черновик");
   await page.getByRole("button", { name: "Сохранить" }).click();

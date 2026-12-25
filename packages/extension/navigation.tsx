@@ -59,7 +59,7 @@ function VacancyChat({ tab, id, token, ready }: {
     const timer = setTimeout(() => {
       const now = Date.now();
       setHistory(items => items.filter(item => item.expires > now));
-      if (chat && chat.expires <= now) select(undefined);
+      if (chat && chat.expires <= now) select();
     }, Math.max(0, earliest - Date.now()));
     return () => clearTimeout(timer);
   }, [history, chat]);
@@ -198,7 +198,7 @@ function VacancyChat({ tab, id, token, ready }: {
       windowId={tab.windowId} onActivity={updateActivity}
       onExpired={() => {
         setHistory(items => items.filter(item => item.id !== chat.id));
-        select(undefined);
+        select();
       }} />}
   </section>;
 }

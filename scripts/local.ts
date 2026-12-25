@@ -36,11 +36,16 @@ function samPath(method: string, url: string) {
   if (method === "GET" && route[3]) return operationPath(chatId, encodeURIComponent(route[3]));
 }
 
+function requestLimit(path: string) {
+  if (path === previewPath || path === approvePath || path === profilePath) return 2_000_000;
+  if (path === chatCollection) return 200_000;
+  return 16384;
+}
+
 async function forward(request: IncomingMessage, response: ServerResponse, path: string) {
   const chunks: Buffer[] = [];
   let size = 0;
-  const limit = path === previewPath || path === approvePath || path === profilePath ? 2_000_000 :
-    path === chatCollection ? 200_000 : 16384;
+  const limit = requestLimit(path);
   for await (const chunk of request) {
     size += chunk.length;
     if (size > limit) {

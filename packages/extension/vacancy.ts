@@ -6,10 +6,13 @@ export function identify(url?: string) {
   if (protocol !== "https:") return;
   for (const site of sites) {
     if (hostname !== site && !hostname.endsWith("." + site)) continue;
-    const vacancyId = site === "linkedin.com"
-      ? pathname.match(/^\/jobs\/view\/(?:[^/]*-)?(\d+)\/?$/)?.[1] ??
-        (pathname.startsWith("/jobs/") ? searchParams.get("currentJobId") : undefined)
-      : pathname.match(/^\/vacancy\/(\d+)\/?$/)?.[1];
+    let vacancyId: string | null | undefined;
+    if (site === "linkedin.com") {
+      vacancyId = /^\/jobs\/view\/(?:[^/]*-)?(\d+)\/?$/.exec(pathname)?.[1];
+      if (!vacancyId && pathname.startsWith("/jobs/")) vacancyId = searchParams.get("currentJobId");
+    } else {
+      vacancyId = /^\/vacancy\/(\d+)\/?$/.exec(pathname)?.[1];
+    }
     if (validVacancyId(vacancyId)) return { site, vacancyId };
   }
 }

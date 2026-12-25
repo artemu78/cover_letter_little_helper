@@ -18,6 +18,7 @@ function completionMessage(event: Event) {
 interface Draft {
   text: string;
   operationId?: string;
+  retry?: boolean;
 }
 
 export function Conversation({ id, token, chat, windowId, onActivity, onExpired }: {
@@ -36,7 +37,6 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
   const mounted = useRef(false);
 
   async function request(path: string, turn?: Turn, apiKey?: string) {
-    await verify(id);
     const response = await fetch(endpoint + path, {
       method: turn ? "POST" : "GET",
       headers: {
@@ -47,52 +47,56 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
       body: turn && JSON.stringify(turn),
       signal: AbortSignal.timeout(20000),
     });
-    if (response.status === 401) throw new Error("Доступ отклонён. Проверьте подключение.");
-    if (response.status === 409) throw new Error("Чат изменился. Проверьте подключение.");
     if (response.status === 410) {
       if (mounted.current) onExpired();
       throw new Error("Срок хранения чата истёк.");
     }
+    if (turn && [400, 401, 403, 409, 413].includes(response.status)) return response;
+    if (response.status === 401) throw new Error("Доступ отклонён. Проверьте подключение.");
+    if (response.status === 409) throw new Error("Чат изменился. Проверьте подключение.");
     if (response.status === 404) return response;
     if (!response.ok) throw new Error("Сервер недоступен.");
     return response;
   }
 
-  async function clearPending(operationId: string, unsent?: string) {
+  async function clearPending(operationId: string, rejected = false) {
     await navigator.locks.request(key, async () => {
       const current = (await chrome.storage.session.get(key))[key] as Draft | undefined;
       if (current?.operationId !== operationId) return;
-      if (unsent) await chrome.storage.session.set({ [key]: { text: unsent } });
-      else await chrome.storage.session.remove(key);
+      if (current.text && (rejected || current.retry)) {
+        await chrome.storage.session.set({ [key]: { text: current.text } });
+      } else {
+        await chrome.storage.session.remove(key);
+      }
     });
+  }
+
+  async function readStatus(operationId?: string) {
+    const path = operationId ? operationPath(chatId, operationId) : chatsPath + chatId;
+    for (let attempt = 0; attempt < 3 && mounted.current; attempt++) {
+      await verify(id);
+      const response = await request(path);
+      if (response.status !== 404) return await response.json() as Chat | Status;
+      if (!operationId) throw new Error("Чат не найден.");
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 750));
+    }
+    // The original POST can still be in flight after the panel reopens.
+    throw new Error("Ожидаем подтверждения сервера.");
   }
 
   async function recover(draft?: Draft) {
     let operationId = draft?.operationId;
     for (let attempt = 0; attempt < 20 && mounted.current; attempt++) {
-      const path = operationId ? operationPath(chatId, operationId) : chatsPath + chatId;
-      const response = await request(path);
+      const saved = await readStatus(operationId);
       if (!mounted.current) return;
-      if (response.status === 404) {
-        if (operationId && attempt < 2) {
-          await new Promise(resolve => setTimeout(resolve, 750));
-          continue;
-        }
-        if (operationId) {
-          await clearPending(operationId, draft?.text);
-          return recover();
-        }
-        throw new Error("Чат не найден.");
-      }
-      const saved = await response.json() as Chat | Status;
-      if (mounted.current) onActivity(saved.expires);
+      onActivity(saved.expires);
       if (!("events" in saved)) {
         setStatus(saved);
         setProgress("");
         return;
       }
       if (operationId) {
-        setText("");
+        if (!draft?.retry) setText("");
         await clearPending(operationId);
         operationId = undefined;
       }
@@ -124,16 +128,26 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired 
       }
       const selected = await savedModel(id);
       if (selected) turn.selection = { provider: selected.provider, model: selected.model };
-      const pending = { text: turn.text, operationId: turn.operationId };
-      await navigator.locks.request(key, async () => {
+      await verify(id);
+      const pending = await navigator.locks.request(key, async () => {
         const previous = (await chrome.storage.session.get(key))[key] as Draft | undefined;
         if (previous?.operationId) throw new Error("Проверьте статус отправленного сообщения.");
-        await chrome.storage.session.set({ [key]: pending });
+        const draft = turn.action === "retry"
+          ? { text: previous?.text ?? "", operationId: turn.operationId, retry: true }
+          : { text: turn.text, operationId: turn.operationId };
+        await chrome.storage.session.set({ [key]: draft });
+        return draft;
       });
       setPartial("");
       setProgress("Отправляем сообщение…");
       try {
         const response = await request(chatsPath + chatId + "/turns", turn, selected?.apiKey);
+        if (!response.ok) {
+          await clearPending(turn.operationId, true);
+          setFailed(true);
+          setProgress("Сервер отклонил сообщение. Проверьте статус чата.");
+          return;
+        }
         const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
         let pending = "";
         let sequence = 0;
