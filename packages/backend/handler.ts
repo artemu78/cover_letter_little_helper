@@ -37,6 +37,20 @@ async function updatePreferences(session: NonNullable<Awaited<ReturnType<typeof 
   return reply(200, { version: version + 1, instructions });
 }
 
+async function dispatch(event: Request, id: string, authorization: string | undefined, body: unknown) {
+  if (event.httpMethod === "POST" && event.path === pairPath) {
+    const code = body && typeof body === "object" && "code" in body ? body.code : undefined;
+    const token = await redeem(id, code);
+    return token ? reply(200, { token }) : unauthorized();
+  }
+  if (event.path !== applicantPath) return reply(404, { error: "unknown" });
+  const session = await authorize(id, authorization);
+  if (!session) return unauthorized();
+  if (event.httpMethod === "GET") return reply(200, session.preferences);
+  if (event.httpMethod === "PATCH") return updatePreferences(session, body);
+  return reply(404, { error: "unknown" });
+}
+
 export async function handler(event: Request) {
   try {
     const id = await deploymentId();
@@ -52,18 +66,7 @@ export async function handler(event: Request) {
     } catch {
       return reply(400, { error: "invalid" });
     }
-    if (event.httpMethod === "POST" && event.path === pairPath) {
-      const code = body && typeof body === "object" && "code" in body ? body.code : undefined;
-      const token = await redeem(id, code);
-      return token ? reply(200, { token }) : unauthorized();
-    }
-    if (event.path === applicantPath) {
-      const session = await authorize(id, input.authorization);
-      if (!session) return unauthorized();
-      if (event.httpMethod === "GET") return reply(200, session.preferences);
-      if (event.httpMethod === "PATCH") return await updatePreferences(session, body);
-    }
-    return reply(404, { error: "unknown" });
+    return await dispatch(event, id, input.authorization, body);
   } catch (error) {
     if (error instanceof TransactionCanceledException) {
       const reasons = error.CancellationReasons;

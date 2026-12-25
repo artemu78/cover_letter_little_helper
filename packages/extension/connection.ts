@@ -29,9 +29,9 @@ async function request(path: string, options: RequestInit = {}) {
   });
   if (response.status === 401 && path !== healthPath) return null;
   if (response.status === 409) throw new ConnectionError("Настройки изменились на другом устройстве. Проверьте подключение, чтобы загрузить новую версию.");
-  if (!response.ok) throw new Error();
+  if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
   const body: unknown = await response.json();
-  if (!body || typeof body !== "object") throw new Error();
+  if (!body || typeof body !== "object") throw new Error("Expected a JSON object");
   return body;
 }
 
@@ -43,27 +43,36 @@ export async function verify(id: string) {
 }
 
 export async function pair(id: string, code: string) {
-  const result = await request(pairPath, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Deployment-Id": id },
-    body: JSON.stringify({ code }),
+  // Keep redemption and storage in the same order across panels in this Chrome profile.
+  await navigator.locks.request(key(id), async () => {
+    const result = await request(pairPath, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Deployment-Id": id },
+      body: JSON.stringify({ code }),
+    });
+    if (!result) throw new ConnectionError("Код недействителен. Получите новый код в терминале.");
+    if (!("token" in result) || !isCredential(result.token)) throw new Error("Invalid pairing response");
+    await storage.set({ [key(id)]: result.token, [selected]: id });
   });
-  if (!result) throw new ConnectionError("Код недействителен. Получите новый код в терминале.");
-  if (!("token" in result) || !isCredential(result.token)) throw new Error();
-  await storage.set({ [key(id)]: result.token, [selected]: id });
 }
 
-export async function preferences(id: string, update?: Preferences) {
-  const token = (await storage.get(key(id)))[key(id)];
+export interface Draft {
+  settings: Preferences;
+  token: string;
+}
+
+export async function preferences(id: string, draft?: Draft) {
+  // A draft must use the credential that authorized its original read.
+  const token = draft ? draft.token : (await storage.get(key(id)))[key(id)];
   if (!isCredential(token)) return undefined;
   const result = await request(applicantPath, {
-    method: update ? "PATCH" : "GET",
+    method: draft ? "PATCH" : "GET",
     headers: {
       "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
     },
-    body: update && JSON.stringify(update),
+    body: draft && JSON.stringify(draft.settings),
   });
   if (result === null) return null;
-  if (!isPreferences(result)) throw new Error();
-  return result;
+  if (!isPreferences(result)) throw new Error("Invalid preferences response");
+  return { token, settings: result };
 }

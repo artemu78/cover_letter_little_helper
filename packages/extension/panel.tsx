@@ -1,20 +1,19 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { endpoint, isDeploymentId, type Preferences } from "@helper/contracts";
-import { ConnectionError, pair, preferences, savedTarget, verify } from "./connection.ts";
+import { endpoint, isDeploymentId } from "@helper/contracts";
+import { ConnectionError, pair, preferences, savedTarget, verify, type Draft } from "./connection.ts";
 
 function Panel() {
   const [id, setId] = useState("");
   const [status, setStatus] = useState("");
   const [checking, setChecking] = useState(true);
   const [verified, setVerified] = useState(false);
-  const [settings, setSettings] = useState<Preferences>();
+  const [draft, setDraft] = useState<Draft>();
   const [code, setCode] = useState("");
 
   async function connect(target: string, action: "check" | "pair" | "save") {
     setChecking(true);
     setStatus("Проверяем подключение…");
-    if (action === "check") setSettings(undefined);
     setVerified(false);
     try {
       await verify(target);
@@ -23,8 +22,8 @@ function Panel() {
         setCode("");
         await pair(target, code.trim());
       }
-      const result = await preferences(target, action === "save" ? settings : undefined);
-      setSettings(result ?? undefined);
+      const result = await preferences(target, action === "save" ? draft : undefined);
+      setDraft(result ?? undefined);
       if (result === null) setStatus("Доступ отклонён. Подключите устройство заново.");
       else setStatus(action === "save" ? "Сохранено" : "Подключено");
     } catch (error) {
@@ -67,31 +66,31 @@ function Panel() {
           setId(event.target.value);
           setStatus("");
           setVerified(false);
-          setSettings(undefined);
+          setDraft(undefined);
           setCode("");
         }} />
       <button type="submit" disabled={checking}>Проверить подключение</button>
     </form>
-    {verified && !settings && <form onSubmit={event => {
+    {verified && !draft && <form onSubmit={event => {
       event.preventDefault();
       void connect(id.trim(), "pair");
     }}>
       <label htmlFor="code">Код сопряжения</label>
       <input id="code" type="password" autoComplete="off" disabled={checking} required
         value={code} onChange={event => setCode(event.target.value)} />
-      <button disabled={checking}>Подключить устройство</button>
+      <button type="submit" disabled={checking}>Подключить устройство</button>
     </form>}
-    {settings && <form onSubmit={event => {
+    {draft && <form onSubmit={event => {
       event.preventDefault();
       void connect(id.trim(), "save");
     }}>
       <label htmlFor="instructions">Личные инструкции</label>
       <textarea id="instructions" rows={4} maxLength={4000} disabled={checking}
-        value={settings.instructions} onChange={event => {
-          setSettings({ ...settings, instructions: event.target.value });
+        value={draft.settings.instructions} onChange={event => {
+          setDraft({ ...draft, settings: { ...draft.settings, instructions: event.target.value } });
           setStatus("");
         }} />
-      <button disabled={checking}>Сохранить</button>
+      <button type="submit" disabled={checking}>Сохранить</button>
     </form>}
     <output>{status}</output>
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>

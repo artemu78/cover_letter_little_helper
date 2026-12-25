@@ -11,7 +11,10 @@ await build({
 
 await build({
   entryPoints: ["packages/backend/owner.ts"],
-  outfile: "dist/owner/owner.cjs",
+  outfile: "dist/owner/owner.mjs",
+  format: "esm",
+  // The bundled AWS SDK still loads Node built-ins through CommonJS.
+  banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
   bundle: true,
   platform: "node",
   target: "node22",

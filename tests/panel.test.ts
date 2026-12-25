@@ -12,6 +12,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   let revoked = false;
   let redirect = false;
   let wrongTarget = false;
+  let conflict = false;
   await browser.route("https://127.0.0.1:3443/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -32,6 +33,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
     assert.equal(path, "/v1/applicant");
     assert.equal(headers.authorization, "Bearer " + token);
     if (revoked) return route.fulfill({ status: 401, json: { error: "unauthorized" } });
+    if (conflict && request.method() === "PATCH") return route.fulfill({ status: 409, json: { error: "conflict" } });
     const data = request.method() === "PATCH" ? request.postDataJSON() : { version: 1, instructions: "Кратко" };
     return route.fulfill({ json: { ...data, version: data.version + 1 } });
   });
@@ -55,6 +57,16 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   await instructions.fill("С примерами");
   await page.getByRole("button", { name: "Сохранить" }).click();
   await page.getByText("Сохранено").waitFor();
+  conflict = true;
+  await instructions.fill("Черновик");
+  await page.getByRole("button", { name: "Сохранить" }).click();
+  await page.getByText(/Настройки изменились/).waitFor();
+  wrongTarget = true;
+  await page.getByRole("button", { name: "Проверить подключение" }).click();
+  await page.getByText(/не совпадает/).waitFor();
+  assert.equal(await instructions.inputValue(), "Черновик");
+  wrongTarget = false;
+  conflict = false;
   await page.reload();
   await instructions.waitFor();
   wrongTarget = true;
@@ -68,6 +80,46 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   revoked = false;
   await pair();
   await instructions.waitFor();
+});
+
+test("a draft cannot use a replacement token from another Chrome panel", async t => {
+  const { browser, panelUrl } = await launchExtension(t);
+  const deploymentId = "7c4c619e-d87a-444e-a916-eac2623d38c0";
+  const health = { version: 1, mode: "local", deploymentId, capabilities: ["health"] };
+  let token = "b".repeat(96);
+  let writes = 0;
+  await browser.route(endpoint + "/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/health") return route.fulfill({ json: health });
+    if (path === "/v1/pair") return route.fulfill({ json: { token } });
+    if (request.headers().authorization !== "Bearer " + token) {
+      return route.fulfill({ status: 401, json: { error: "unauthorized" } });
+    }
+    if (request.method() === "PATCH") writes++;
+    return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
+  });
+  const first = await browser.newPage();
+  await first.goto(panelUrl);
+  await first.getByLabel("Идентификатор развёртывания").fill(deploymentId);
+  await first.getByRole("button", { name: "Проверить подключение" }).click();
+  const pair = async (page: typeof first, code: string) => {
+    await page.getByLabel("Код сопряжения").fill(code);
+    await page.getByRole("button", { name: "Подключить устройство" }).click();
+    await page.getByLabel("Личные инструкции").waitFor();
+  };
+  await pair(first, "a".repeat(96));
+  await first.getByLabel("Личные инструкции").fill("Старый черновик");
+  token = "c".repeat(96);
+  const second = await browser.newPage();
+  await second.goto(panelUrl);
+  await second.getByText(/Подключите устройство заново/).waitFor();
+  await pair(second, "d".repeat(96));
+  await first.getByRole("button", { name: "Сохранить" }).click();
+  await first.getByText(/Подключите устройство заново/).waitFor();
+  assert.equal(writes, 0);
+  await second.reload();
+  await second.getByLabel("Личные инструкции").waitFor();
 });
 
 test("closed panel stays passive, then verifies only the expected local deployment", async (t) => {

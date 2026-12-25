@@ -12,7 +12,10 @@ const offline = process.env.OFFLINE === "1";
 const ca = readFileSync(process.env.TEST_CA ?? ".local/cert.pem");
 
 function owner(...args: string[]) {
-  const output = execFileSync("npm", ["--silent", "run", "device", "--", ...args], { encoding: "utf8" });
+  const output = execFileSync("npm", ["--silent", "run", "device", "--", ...args], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin" },
+  });
   const result = JSON.parse(output);
   assert.equal(result.endpoint, endpoint);
   assert.equal(result.deploymentId, expected);
@@ -49,7 +52,7 @@ test("one device can redeem a code only once", devices, async t => {
   t.after(() => owner("revoke", details.deviceId));
   const redeem = () => api("POST", "pair", { code: details.code });
   const results = await Promise.all([redeem(), redeem()]);
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 401]);
+  assert.deepEqual(results.map(r => r.status).sort((a, b) => a - b), [200, 401]);
   assert.equal((await redeem()).status, 401);
 });
 

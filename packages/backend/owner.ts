@@ -13,7 +13,9 @@ async function main() {
   console.log(JSON.stringify({ endpoint, deploymentId: id, ...details }));
 }
 
-main().catch(() => {
+try {
+  await main();
+} catch {
   console.error("Проверьте запуск локального сервера и команду pair <название>, rotate <deviceId> или revoke <deviceId>.");
   process.exitCode = 1;
-});
+}
