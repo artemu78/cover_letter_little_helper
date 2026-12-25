@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { X509Certificate, createHash } from "node:crypto";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { get, request } from "node:https";
@@ -36,13 +37,23 @@ function api(method: string, path: string, body?: unknown, token?: string, deplo
       response.on("data", chunk => raw += chunk);
       response.on("error", reject);
       response.on("end", () => {
-        try { resolve({ status: response.statusCode!, data: JSON.parse(raw) }); }
+        try {
+          const data = response.headers["content-type"] === "application/x-ndjson"
+            ? raw.trim().split("\n").map(line => JSON.parse(line)) : JSON.parse(raw);
+          resolve({ status: response.statusCode!, data });
+        }
         catch (error) { reject(error); }
       });
     });
     req.on("error", reject);
     req.end(body && JSON.stringify(body));
   });
+}
+
+function certificateArgs() {
+  const key = new X509Certificate(ca).publicKey.export({ type: "spki", format: "der" });
+  const pin = createHash("sha256").update(key).digest("base64");
+  return ["--ignore-certificate-errors-spki-list=" + pin];
 }
 
 const devices = { skip: process.env.TEST_DEVICES !== "1" || offline, timeout: 90000 };
@@ -115,7 +126,7 @@ function health(trust?: Buffer) {
 test("Chrome pairs against the local API and reconnects after rotation", {
   ...devices, skip: devices.skip || process.env.UNTRUSTED === "1",
 }, async t => {
-  const { browser, panelUrl } = await launchExtension(t);
+  const { browser, panelUrl } = await launchExtension(t, "", process.env.TEST_PIN === "1" ? certificateArgs() : []);
   const page = await browser.newPage();
   await page.goto(panelUrl);
   await page.getByLabel("Идентификатор развёртывания").fill(expected);
@@ -148,7 +159,7 @@ test("the public health endpoint requires trusted TLS and returns the local depl
 });
 
 test("Chrome checks the saved deployment over TLS without fallback", async (t) => {
-  const { browser, panelUrl } = await launchExtension(t);
+  const { browser, panelUrl } = await launchExtension(t, "", process.env.TEST_PIN === "1" ? certificateArgs() : []);
   const page = await browser.newPage();
   const urls: string[] = [];
   browser.on("request", request => {
@@ -160,4 +171,119 @@ test("Chrome checks the saved deployment over TLS without fallback", async (t) =
   const unavailable = offline || process.env.UNTRUSTED === "1";
   await page.getByText(unavailable ? /Сервер недоступен/ : /Подключено/).waitFor();
   assert.deepEqual(urls, [endpoint + healthPath]);
+});
+test("a disconnected turn commits once and rejects changed input and stale revisions", devices, async t => {
+  const device = owner("pair", "Conversation");
+  t.after(() => owner("revoke", device.deviceId));
+  const { token } = (await api("POST", "pair", { code: device.code })).data as { token: string };
+  const chatId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+  const turn = { operationId, expectedRevision: 0, action: "answer", text: "Вёл команду" };
+  const path = "chats/" + chatId;
+  const post = (body: unknown) => api("POST", path + "/turns", body, token);
+  const status = () => api("GET", path + "/operations/" + operationId, undefined, token);
+  const first = await new Promise<string>((resolve, reject) => {
+    const req = request(endpoint + "/v1/" + path + "/turns", {
+      ca, method: "POST", headers: { "X-Deployment-Id": expected, Authorization: "Bearer " + token },
+    }, response => {
+      if (response.statusCode !== 200) return reject(new Error("Turn failed"));
+      response.once("data", chunk => {
+        resolve(chunk.toString().split("\n")[0]);
+        response.destroy();
+      });
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(turn));
+  });
+  assert.equal(JSON.parse(first).type, "progress");
+  const duplicate = post(turn);
+  assert.equal((await post({ ...turn, text: "Другое" })).status, 409);
+  assert.equal((await post({ ...turn, operationId: crypto.randomUUID() })).status, 409);
+  const replay = await post(turn);
+  assert.equal(replay.status, 200);
+  const saved = (await status()).data as import("../packages/contracts/chat.ts").Status;
+  assert.equal(saved.calls, 1);
+  assert.equal(saved.messages.length, 2);
+  assert.equal(saved.events.at(-1)?.type, "done");
+  assert.deepEqual(replay.data, saved.events);
+  assert.deepEqual((await duplicate).data, saved.events);
+  assert.deepEqual(saved.events.map(event => event.type), ["progress", "delta", "delta", "usage", "done"]);
+  assert.deepEqual(saved.events.map(event => event.sequence),
+    [0, 1, 2, 3, 4]);
+  const next = { ...turn, expectedRevision: 2, operationId: crypto.randomUUID(), text: "Ещё один ответ" };
+  assert.equal((await post(next)).status, 200);
+  const resumed = (await api("GET", path + "/operations/" + next.operationId, undefined, token)).data as
+    import("../packages/contracts/chat.ts").Status;
+  assert.equal(resumed.calls, 2);
+  assert.equal(resumed.messages.length, 4);
+});
+test("Chrome resumes a streamed turn with one simulated call", devices, async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const profile = mkdtempSync(tmpdir() + "/conversation-");
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const launch = () => launchExtension(t, profile, certificateArgs());
+  const device = owner("pair", "Chrome");
+  t.after(() => owner("revoke", device.deviceId));
+  const first = await launch();
+  const page = await first.browser.newPage();
+  await page.goto(first.panelUrl);
+  await page.getByLabel("Идентификатор развёртывания").fill(expected);
+  await page.getByRole("button", { name: "Проверить подключение" }).click();
+  await page.getByLabel("Код сопряжения").fill(device.code);
+  await page.getByRole("button", { name: "Подключить устройство" }).click();
+  await page.getByLabel("Сообщение").fill("Пишу на TypeScript");
+  await page.getByRole("button", { name: "Отправить" }).click();
+  await page.getByText("Готовим ответ…").waitFor();
+  await first.browser.close();
+  const second = await launch();
+  const restored = await second.browser.newPage();
+  await restored.goto(second.panelUrl);
+  await restored.getByText("Вызовов симулятора: 1").waitFor();
+  const answer = restored.getByText("Получен ответ: Пишу на TypeScript", { exact: true });
+  await restored.getByText("Ответ сохранён").waitFor();
+  await answer.waitFor();
+  assert.equal(await answer.count(), 1);
+});
+test("an interrupted turn requires an explicit retry and preserves the applicant input", devices, async t => {
+  const device = owner("pair", "Interrupted");
+  t.after(() => owner("revoke", device.deviceId));
+  const pair = async (code: string) => (await api("POST", "pair", { code })).data as { token: string };
+  const { token } = await pair(device.code);
+  const chatId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+  const path = "chats/" + chatId;
+  const turn = { operationId, expectedRevision: 0, action: "answer", text: "Стаж 5 лет" };
+  const started = Date.now();
+  await new Promise<void>((resolve, reject) => {
+    const req = request(endpoint + "/v1/" + path + "/turns", {
+      ca, method: "POST", headers: { "X-Deployment-Id": expected, Authorization: "Bearer " + token },
+    }, response => {
+      if (response.statusCode !== 200) return reject(new Error("Turn failed"));
+      response.once("data", () => {
+        response.destroy();
+        resolve();
+      });
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(turn));
+  });
+  const replacement = await pair(owner("rotate", device.deviceId).code);
+  const read = async (id: string) => {
+    const result = await api("GET", path + "/operations/" + id, undefined, replacement.token);
+    assert.equal(result.status, 200);
+    return result.data as import("../packages/contracts/chat.ts").Status;
+  };
+  await new Promise(resolve => setTimeout(resolve, 18000 - (Date.now() - started)));
+  const interrupted = await read(operationId);
+  assert.equal(interrupted.events.at(-1)?.uncertain, true);
+  assert.equal(interrupted.calls, 1);
+  assert.deepEqual(interrupted.messages, [{ role: "applicant", text: turn.text }]);
+  const retry = { ...turn, action: "retry", retryOf: operationId, operationId: crypto.randomUUID(),
+    expectedRevision: interrupted.revision };
+  assert.equal((await api("POST", path + "/turns", retry, replacement.token)).status, 200);
+  const saved = await read(retry.operationId);
+  assert.equal(saved.calls, 2);
+  assert.equal(saved.messages.length, 2);
+  assert.equal(saved.events.at(-1)?.type, "done");
 });

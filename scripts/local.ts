@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
+import { chatRoute, operationPath, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
@@ -28,19 +28,70 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
     }
     chunks.push(chunk);
   }
-  const result = await fetch(samAddress.origin + path, {
+  const headers = {
+    "X-Attempt": crypto.randomUUID(),
+    "Content-Type": "application/json",
+    "X-Deployment-Id": request.headers["x-deployment-id"]?.toString() ?? "",
+    ...(path !== pairPath && request.headers.authorization && { Authorization: request.headers.authorization }),
+  };
+  const body = Buffer.concat(chunks);
+  const result = fetch(samAddress.origin + path, {
     method: request.method,
-    headers: {
-      "Content-Type": "application/json",
-      "X-Deployment-Id": request.headers["x-deployment-id"]?.toString() ?? "",
-      ...(path === applicantPath && request.headers.authorization && { Authorization: request.headers.authorization }),
-    },
-    body: request.method === "GET" ? undefined : Buffer.concat(chunks),
-    redirect: "error", signal: AbortSignal.timeout(12000),
+    headers,
+    body: request.method === "GET" ? undefined : body,
+    redirect: "error", signal: AbortSignal.timeout(15000),
   });
-  const data = await result.json();
-  response.writeHead(result.status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-  response.end(JSON.stringify(data));
+  const route = chatRoute.exec(path);
+  if (route && request.method === "POST") {
+    let operationId;
+    try { operationId = JSON.parse(body.toString()).operationId; } catch {}
+    if (typeof operationId === "string" && /^[\w-]{1,64}$/.test(operationId)) {
+      return stream(response, result, operationPath(route[1], operationId), headers);
+    }
+  }
+  const reply = await result;
+  response.writeHead(reply.status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  response.end(JSON.stringify(await reply.json()));
+}
+
+// SAM buffers Lambda responses. Read committed events while the original invocation runs.
+async function stream(response: ServerResponse, result: Promise<Response>, path: string, headers: Record<string, string>) {
+  let sent = 0;
+  function send(events: Event[]) {
+    if (response.destroyed) return;
+    if (!sent) response.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
+    for (const event of events.slice(sent)) response.write(JSON.stringify(event) + "\n");
+    sent = events.length;
+  }
+  const finished = result.then(reply => reply, () => null);
+  while (!response.destroyed) {
+    const reply = await Promise.race([finished, delay(350, undefined)]);
+    if (reply !== undefined) break;
+    const poll = await fetch(samAddress.origin + path, { headers, signal: AbortSignal.timeout(4000) });
+    if (poll.ok) {
+      const status = await poll.json() as Status;
+      if (status.attempt === headers["X-Attempt"]) send(status.events);
+    }
+  }
+  const reply = await finished;
+  if (response.destroyed) return;
+  if (reply?.status === 202) {
+    send(await reply.json() as Event[]);
+    const deadline = Date.now() + 16000;
+    while (!response.destroyed && Date.now() < deadline) {
+      await delay(500);
+      const poll = await fetch(samAddress.origin + path, { headers, signal: AbortSignal.timeout(4000) });
+      if (!poll.ok) break;
+      const status = await poll.json() as Status;
+      send(status.events);
+      if (["done", "error"].includes(status.events.at(-1)!.type)) break;
+    }
+  } else if (reply?.ok) send(await reply.json() as Event[]);
+  else if (!sent) {
+    response.writeHead(reply?.status ?? 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    return response.end(reply ? await reply.text() : JSON.stringify({ error: "unavailable" }));
+  }
+  response.end();
 }
 
 const server = createServer({
@@ -48,7 +99,9 @@ const server = createServer({
   cert: readFileSync(".local/cert.pem"),
   minVersion: "TLSv1.2",
 }, async (request, response) => {
-  const path = routes.get(request.method + " " + request.url);
+  const route = chatRoute.exec(request.url ?? "");
+  const path = route && request.method === (route[3] ? "GET" : "POST")
+    ? request.url : routes.get(request.method + " " + request.url);
   if (!path || request.headers.host !== address.host) {
     response.writeHead(404).end();
     return;
@@ -63,7 +116,8 @@ const server = createServer({
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));
   } catch {
-    response.writeHead(503).end();
+    if (response.headersSent) response.destroy();
+    else response.writeHead(503).end();
   }
 });
 
