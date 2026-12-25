@@ -2,10 +2,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
+import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { endpoint, healthPath, isLocalHealth } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
+const samAddress = new URL("http://127.0.0.1:3300");
 let ready = false;
 const server = createServer({
   key: readFileSync(".local/key.pem"),
@@ -21,7 +23,7 @@ const server = createServer({
     return;
   }
   try {
-    const health = await check();
+    const health = await readSamHealth();
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));
   } catch {
@@ -29,8 +31,8 @@ const server = createServer({
   }
 });
 
-async function check() {
-  const response = await fetch("http://127.0.0.1:3300" + healthPath, {
+async function readSamHealth() {
+  const response = await fetch(samAddress.origin + healthPath, {
     redirect: "error", signal: AbortSignal.timeout(12000),
   });
   const body: unknown = await response.json();
@@ -60,10 +62,17 @@ function compose(action: "up" | "down") {
 // Reserve the only public port before touching the shared Docker project.
 server.listen(Number(address.port), address.hostname);
 await once(server, "listening");
+// Fail before probing /health if another process already owns SAM's port.
+const probe = createSocket();
+probe.listen(Number(samAddress.port), samAddress.hostname);
+await once(probe, "listening");
+probe.close();
+await once(probe, "close");
+
 compose("up");
 const sam = spawn("sam", [
   "local", "start-api", "--template", "infra/template.yaml",
-  "--host", "127.0.0.1", "--port", "3300", "--container-host", "127.0.0.1",
+  "--host", samAddress.hostname, "--port", samAddress.port, "--container-host", samAddress.hostname,
   "--docker-network", "cover-letter-local", "--skip-pull-image",
   "--parameter-overrides", "Architecture=" + (process.arch === "arm64" ? "arm64" : "x86_64"),
 ], { env, stdio: "inherit" });
@@ -80,7 +89,7 @@ try {
   for (let attempt = 0; !stopping; attempt++) {
     if (sam.exitCode !== null || sam.signalCode) throw new Error("SAM stopped");
     try {
-      const health = await check();
+      const health = await readSamHealth();
       ready = true;
       console.log(endpoint, "Идентификатор развёртывания", health.deploymentId);
       break;

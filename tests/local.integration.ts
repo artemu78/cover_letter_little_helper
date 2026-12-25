@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { get } from "node:https";
-import { chromium } from "playwright";
-import { resolve } from "node:path";
+import { launchExtension } from "./browser.ts";
 import { endpoint, healthPath, isLocalHealth, isDeploymentId } from "../packages/contracts/health.ts";
 
 const expected = process.env.EXPECTED_ID;
@@ -34,19 +33,13 @@ test("the public health endpoint requires trusted TLS and returns the local depl
 });
 
 test("Chrome checks the saved deployment over TLS without fallback", async (t) => {
-  const extension = resolve("dist/extension");
-  const browser = await chromium.launchPersistentContext("", {
-    channel: "chromium",
-    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
-  });
-  t.after(() => browser.close());
-  const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent("serviceworker");
+  const { browser, panelUrl } = await launchExtension(t);
   const page = await browser.newPage();
   const urls: string[] = [];
-  page.on("request", request => {
+  browser.on("request", request => {
     if (request.url().startsWith("http")) urls.push(request.url());
   });
-  await page.goto(new URL("/panel.html", worker.url()).href);
+  await page.goto(panelUrl);
   await page.getByLabel("Идентификатор развёртывания").fill(expected);
   await page.getByRole("button", { name: "Проверить подключение" }).click();
   const unavailable = offline || process.env.UNTRUSTED === "1";

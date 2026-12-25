@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolve } from "node:path";
-import { chromium } from "playwright";
+import { launchExtension } from "./browser.ts";
 
 test("closed panel stays passive, then verifies only the expected local deployment", async (t) => {
-  const extension = resolve("dist/extension");
-  const browser = await chromium.launchPersistentContext("", {
-    channel: "chromium",
-    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
-  });
-  t.after(() => browser.close());
-  const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent("serviceworker");
+  const { browser, panelUrl } = await launchExtension(t);
   const requests: string[] = [];
+  browser.on("request", request => {
+    if (request.url().startsWith("http") && request.url() !== "https://hh.ru/vacancy/1") {
+      requests.push(request.url());
+    }
+  });
   const health = {
     version: 1,
     mode: "local",
@@ -23,7 +21,6 @@ test("closed panel stays passive, then verifies only the expected local deployme
     const request = route.request();
     if (request.url() === "https://hh.ru/vacancy/1") return route.fulfill({ body: "Vacancy" });
     if (!request.url().startsWith("http")) return route.continue();
-    requests.push(request.url());
     assert.equal(request.method(), "GET");
     assert.equal(request.headers().authorization, undefined);
     assert.equal(request.headers().cookie, undefined);
@@ -33,7 +30,7 @@ test("closed panel stays passive, then verifies only the expected local deployme
   const page = await browser.newPage();
   await page.goto("https://hh.ru/vacancy/1");
   assert.deepEqual(requests, []);
-  await page.goto(new URL("/panel.html", worker.url()).href);
+  await page.goto(panelUrl);
   await page.getByText("Локальная эмуляция AWS").waitFor();
   await page.getByText("https://127.0.0.1:3443").waitFor();
   await page.getByText(/Docker.*SAM/).waitFor();
