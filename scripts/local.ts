@@ -17,6 +17,14 @@ const routes = new Map([
   ["PATCH " + applicantPath, applicantPath],
 ]);
 
+function samPath(method: string, url: string) {
+  const route = chatRoute.exec(url);
+  if (!route) return routes.get(method + " " + url);
+  const chatId = encodeURIComponent(route[1]);
+  if (method === "POST" && !route[3]) return "/v1/chats/" + chatId + "/turns";
+  if (method === "GET" && route[3]) return operationPath(chatId, encodeURIComponent(route[3]));
+}
+
 async function forward(request: IncomingMessage, response: ServerResponse, path: string) {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -35,7 +43,9 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
     ...(path !== pairPath && request.headers.authorization && { Authorization: request.headers.authorization }),
   };
   const body = Buffer.concat(chunks);
-  const result = fetch(samAddress.origin + path, {
+  const target = new URL(samAddress);
+  target.pathname = path;
+  const result = fetch(target, {
     method: request.method,
     headers,
     body: request.method === "GET" ? undefined : body,
@@ -46,7 +56,9 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
     let operationId;
     try { operationId = JSON.parse(body.toString()).operationId; } catch {}
     if (typeof operationId === "string" && /^[\w-]{1,64}$/.test(operationId)) {
-      return stream(response, result, operationPath(route[1], operationId), headers);
+      const status = new URL(samAddress);
+      status.pathname = operationPath(encodeURIComponent(route[1]), encodeURIComponent(operationId));
+      return stream(response, result, status, headers);
     }
   }
   const reply = await result;
@@ -55,7 +67,7 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
 }
 
 // SAM buffers Lambda responses. Read committed events while the original invocation runs.
-async function stream(response: ServerResponse, result: Promise<Response>, path: string, headers: Record<string, string>) {
+async function stream(response: ServerResponse, result: Promise<Response>, statusUrl: URL, headers: Record<string, string>) {
   let sent = 0;
   function send(events: Event[]) {
     if (response.destroyed) return;
@@ -63,11 +75,14 @@ async function stream(response: ServerResponse, result: Promise<Response>, path:
     for (const event of events.slice(sent)) response.write(JSON.stringify(event) + "\n");
     sent = events.length;
   }
+  const pollStatus = () => fetch(statusUrl, {
+    headers, redirect: "error", signal: AbortSignal.timeout(4000),
+  });
   const finished = result.then(reply => reply, () => null);
   while (!response.destroyed) {
     const reply = await Promise.race([finished, delay(350, undefined)]);
     if (reply !== undefined) break;
-    const poll = await fetch(samAddress.origin + path, { headers, signal: AbortSignal.timeout(4000) });
+    const poll = await pollStatus();
     if (poll.ok) {
       const status = await poll.json() as Status;
       if (status.attempt === headers["X-Attempt"]) send(status.events);
@@ -80,7 +95,7 @@ async function stream(response: ServerResponse, result: Promise<Response>, path:
     const deadline = Date.now() + 16000;
     while (!response.destroyed && Date.now() < deadline) {
       await delay(500);
-      const poll = await fetch(samAddress.origin + path, { headers, signal: AbortSignal.timeout(4000) });
+      const poll = await pollStatus();
       if (!poll.ok) break;
       const status = await poll.json() as Status;
       send(status.events);
@@ -99,9 +114,7 @@ const server = createServer({
   cert: readFileSync(".local/cert.pem"),
   minVersion: "TLSv1.2",
 }, async (request, response) => {
-  const route = chatRoute.exec(request.url ?? "");
-  const path = route && request.method === (route[3] ? "GET" : "POST")
-    ? request.url : routes.get(request.method + " " + request.url);
+  const path = samPath(request.method ?? "", request.url ?? "");
   if (!path || request.headers.host !== address.host) {
     response.writeHead(404).end();
     return;
