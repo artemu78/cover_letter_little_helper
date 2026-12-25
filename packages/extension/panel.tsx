@@ -23,7 +23,7 @@ function Panel() {
         cache: "no-store",
         signal: AbortSignal.timeout(15000),
       });
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw new Error(`Health check failed with HTTP ${response.status}`);
       const health: unknown = await response.json();
       if (!isLocalHealth(health)) {
         setStatus("Несовместимый сервер. Проверьте режим и версию.");
@@ -51,9 +51,9 @@ function Panel() {
           setId(event.target.value);
           setStatus("");
         }} />
-      <button disabled={checking}>Проверить подключение</button>
+      <button type="submit" disabled={checking}>Проверить подключение</button>
     </form>
-    <p role="status">{status}</p>
+    <output>{status}</output>
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;
 }

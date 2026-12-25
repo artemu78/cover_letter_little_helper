@@ -30,8 +30,8 @@ async function deploymentId() {
         AttributeDefinitions: [{ AttributeName: "name", AttributeType: "S" }],
         BillingMode: "PAY_PER_REQUEST",
       }));
-    } catch (conflict) {
-      if (!(conflict instanceof ResourceInUseException)) throw conflict;
+    } catch (error_) {
+      if (!(error_ instanceof ResourceInUseException)) throw error_;
     }
   }
   if (!result?.Item) {
@@ -42,8 +42,8 @@ async function deploymentId() {
         ConditionExpression: "attribute_not_exists(#name)",
         ExpressionAttributeNames: { "#name": "name" },
       }));
-    } catch (conflict) {
-      if (!(conflict instanceof ConditionalCheckFailedException)) throw conflict;
+    } catch (error_) {
+      if (!(error_ instanceof ConditionalCheckFailedException)) throw error_;
     }
     result = await db.send(read);
   }

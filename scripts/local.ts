@@ -41,7 +41,7 @@ async function readSamHealth() {
 }
 
 const env = {
-  PATH: process.env.PATH,
+  PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
   HOME: process.env.HOME,
   DOCKER_HOST: process.env.DOCKER_HOST,
   AWS_ACCESS_KEY_ID: "local",
@@ -86,7 +86,8 @@ process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
 try {
-  for (let attempt = 0; !stopping; attempt++) {
+  for (let attempt = 0; attempt <= 30; attempt++) {
+    if (stopping) break;
     if (sam.exitCode !== null || sam.signalCode) throw new Error("SAM stopped");
     try {
       const health = await readSamHealth();

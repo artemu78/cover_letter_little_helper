@@ -18,5 +18,5 @@ input, button {
 }
 button { background: #09594b; color: white; cursor: pointer; font-weight: 600; }
 button:disabled { opacity: .65; cursor: wait; }
-[role="status"] { font-weight: 600; }
+output { display: block; margin: 15px 0; font-weight: 600; }
 aside { border-top: 1px solid #ccd7d3; padding-top: 16px; font-size: 14px; }
