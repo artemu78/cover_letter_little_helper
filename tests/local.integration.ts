@@ -5,20 +5,32 @@ import { readFileSync } from "node:fs";
 import { get, request } from "node:https";
 import { execFileSync } from "node:child_process";
 import { launchExtension } from "./browser.ts";
-import { endpoint, healthPath, isLocalHealth, isDeploymentId, isCredential, isPreferences } from "../packages/contracts/health.ts";
+import { endpoint as loopback, healthPath, isHealth, isOwner, isAwsEndpoint, isDeploymentId, isCredential, isPreferences } from "../packages/contracts/health.ts";
 
+const cloud = process.env.npm_lifecycle_event === "test:aws";
+const endpoint = cloud ? process.env.TEST_AWS_ENDPOINT! : loopback;
 const expected = process.env.EXPECTED_ID;
-assert.ok(isDeploymentId(expected), "Set EXPECTED_ID to the ID from the first local startup");
-const offline = process.env.OFFLINE === "1";
-const ca = readFileSync(process.env.TEST_CA ?? ".local/cert.pem");
+assert.ok(isDeploymentId(expected), "Set EXPECTED_ID to the ID from the owner command");
+const offline = !cloud && process.env.OFFLINE === "1";
+const ca = cloud ? undefined : readFileSync(process.env.TEST_CA ?? ".local/cert.pem");
+
+if (cloud) {
+  assert.ok(isAwsEndpoint(endpoint) && isOwner(process.env.HELPER_ACCOUNT));
+  assert.equal(process.env.AUTHORIZE_PAID_AWS_TESTS, endpoint, "Authorize paid checks for this exact endpoint");
+  assert.equal(process.env.TEST_DEVICES, "1", "Use a separate test stack");
+  // Fail before registering any test that could pair or modify data.
+  await verifyEndpoint();
+}
 
 function owner(...args: string[]) {
-  const output = execFileSync("npm", ["--silent", "run", "device", "--", ...args], {
+  const command = cloud ? "aws:device" : "device";
+  const output = execFileSync("npm", ["--silent", "run", command, "--", ...args], {
     encoding: "utf8",
     env: { ...process.env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin" },
   });
   const result = JSON.parse(output);
   assert.equal(result.endpoint, endpoint);
+  if (cloud) assert.equal(result.owner, process.env.HELPER_ACCOUNT);
   assert.equal(result.deploymentId, expected);
   return result;
 }
@@ -51,12 +63,24 @@ function api(method: string, path: string, body?: unknown, token?: string, deplo
 }
 
 function certificateArgs() {
-  const key = new X509Certificate(ca).publicKey.export({ type: "spki", format: "der" });
+  const key = new X509Certificate(ca!).publicKey.export({ type: "spki", format: "der" });
   const pin = createHash("sha256").update(key).digest("base64");
   return ["--ignore-certificate-errors-spki-list=" + pin];
 }
 
 const devices = { skip: process.env.TEST_DEVICES !== "1" || offline, timeout: 90000 };
+
+async function verifyEndpoint() {
+  if (offline) return assert.rejects(health(ca), { code: "ECONNREFUSED" });
+  await assert.rejects(health(Buffer.alloc(0)), /self.signed|unable to verify/i);
+  const result = await health(ca);
+  assert.ok(isHealth(result));
+  assert.equal(result.mode, cloud ? "aws" : "local");
+  if (cloud) assert.equal(result.owner, process.env.HELPER_ACCOUNT);
+  assert.equal(result.deploymentId, expected);
+}
+
+if (!cloud) test("the public health endpoint requires trusted TLS and returns the expected deployment", verifyEndpoint);
 
 test("one device can redeem a code only once", devices, async t => {
   const details = owner("pair", "Chrome");
@@ -124,7 +148,7 @@ function health(trust?: Buffer) {
 }
 
 test("Chrome pairs against the local API and reconnects after rotation", {
-  ...devices, skip: devices.skip || process.env.UNTRUSTED === "1",
+  ...devices, skip: cloud || devices.skip || process.env.UNTRUSTED === "1",
 }, async t => {
   const { browser, panelUrl } = await launchExtension(t, "", process.env.TEST_PIN === "1" ? certificateArgs() : []);
   const page = await browser.newPage();
@@ -150,15 +174,7 @@ test("Chrome pairs against the local API and reconnects after rotation", {
   assert.equal(await instructions.inputValue(), "С примерами");
 });
 
-test("the public health endpoint requires trusted TLS and returns the local deployment", async () => {
-  if (offline) return assert.rejects(health(ca), { code: "ECONNREFUSED" });
-  await assert.rejects(health(Buffer.alloc(0)), /self.signed|unable to verify/i);
-  const result = await health(ca);
-  assert.ok(isLocalHealth(result));
-  assert.equal(result.deploymentId, expected);
-});
-
-test("Chrome checks the saved deployment over TLS without fallback", async (t) => {
+test("Chrome checks the saved deployment over TLS without fallback", { skip: cloud }, async (t) => {
   const { browser, panelUrl } = await launchExtension(t, "", process.env.TEST_PIN === "1" ? certificateArgs() : []);
   const page = await browser.newPage();
   const urls: string[] = [];
@@ -208,8 +224,12 @@ test("a disconnected turn commits once and rejects changed input and stale revis
       ca, method: "POST", headers: { "X-Deployment-Id": expected, Authorization: "Bearer " + token },
     }, response => {
       if (response.statusCode !== 200) return reject(new Error("Turn failed"));
-      response.once("data", chunk => {
-        resolve(chunk.toString().split("\n")[0]);
+      let partial = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => {
+        partial += chunk;
+        if (!partial.includes("\n")) return;
+        resolve(partial.split("\n")[0]);
         response.destroy();
       });
     });
@@ -217,6 +237,12 @@ test("a disconnected turn commits once and rejects changed input and stale revis
     req.end(JSON.stringify(turn));
   });
   assert.equal(JSON.parse(first).type, "progress");
+  // Recover through status before replaying. An in-flight duplicate may return a partial event list.
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const current = (await status()).data as import("../packages/contracts/chat.ts").Status;
+    if (current.events?.at(-1)?.type === "done") break;
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
   const duplicate = post(turn);
   assert.equal((await post({ ...turn, text: "Другое" })).status, 409);
   assert.equal((await post({ ...turn, operationId: crypto.randomUUID() })).status, 409);
@@ -238,7 +264,7 @@ test("a disconnected turn commits once and rejects changed input and stale revis
   assert.equal(resumed.calls, 2);
   assert.equal(resumed.messages.length, 4);
 });
-test("Chrome resumes a streamed turn with one simulated call", devices, async t => {
+test("Chrome resumes a streamed turn with one simulated call", { ...devices, skip: cloud || devices.skip }, async t => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const profile = mkdtempSync(tmpdir() + "/conversation-");

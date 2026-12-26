@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { chatCollection, isVacancy, type ChatSummary, type Vacancy } from "@helper/contracts";
-import { confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
+import { type Target, scope, confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
 import { capture, captureKey, identify } from "./vacancy.ts";
 import { Conversation } from "./conversation.tsx";
 
@@ -32,7 +32,7 @@ function useActiveTab() {
 type Capture = Awaited<ReturnType<typeof capture>>;
 
 interface NavigationProps {
-  id: string;
+  target: Target;
   token: string;
   ready: boolean;
   simulated: boolean;
@@ -44,7 +44,7 @@ export function Navigation(props: Readonly<NavigationProps>) {
   return <VacancyChat key={tab.id + "/" + tab.url} tab={tab} {...props} />;
 }
 
-function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationProps & { tab: chrome.tabs.Tab }>) {
+function VacancyChat({ tab, target, token, ready, simulated }: Readonly<NavigationProps & { tab: chrome.tabs.Tab }>) {
   const identity = identify(tab.url);
   const [history, setHistory] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<ChatSummary>();
@@ -55,13 +55,14 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   const [description, setDescription] = useState("");
   const [employer, setEmployer] = useState("");
   const [title, setTitle] = useState("");
+  const id = scope(target);
   const last = "last-chat/" + id;
   const panelTab = tab.url?.startsWith(chrome.runtime.getURL(""));
   const pasted = "pasted/" + tab.id + "/" + id;
 
   async function prune(live: ChatSummary[], session: Record<string, unknown>, previousLast: unknown) {
     const active = new Set(live.map(item => item.id));
-    const prefix = deploymentKey(id) + "/conversation/";
+    const prefix = deploymentKey(target) + "/conversation/";
     const candidates = new Map<string, string>();
     for (const name of Object.keys(session)) {
       if (name.startsWith(prefix)) candidates.set(name, name.slice(prefix.length).split("/")[1]);
@@ -72,10 +73,10 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
     if (typeof previousLast === "string") candidates.set(last, previousLast);
     const expired = new Set<string>();
     for (const chatId of new Set(candidates.values())) {
-      if (!active.has(chatId) && await confirmedExpired(id, token, chatId)) expired.add(chatId);
+      if (!active.has(chatId) && await confirmedExpired(target, token, chatId)) expired.add(chatId);
     }
     if (!expired.size) return;
-    await withDevice(id, async () => {
+    await withDevice(target, async () => {
       const keys = [...candidates.keys()].filter(name => name !== last && expired.has(candidates.get(name)!));
       const current = await chrome.storage.session.get(keys);
       const unchanged = keys.filter(name => JSON.stringify(current[name]) === JSON.stringify(session[name]));
@@ -109,10 +110,10 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
     setChat(next);
     setPasting(!next && !identity);
     setError("");
-    if (next && panelTab) void withDevice(id, () => chrome.storage.local.set({ [last]: next.id }));
+    if (next && panelTab) void withDevice(target, () => chrome.storage.local.set({ [last]: next.id }));
     if (next && next.site && !panelTab) void chrome.storage.session.remove(pasted);
     if (next && !next.site && !panelTab) {
-      void withDevice(id, () => chrome.storage.session.set({ [pasted]: { url: tab.url, id: next.id } }));
+      void withDevice(target, () => chrome.storage.session.set({ [pasted]: { url: tab.url, id: next.id } }));
     }
   }
 
@@ -126,7 +127,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
 
   async function load() {
     const [session, local] = await Promise.all([chrome.storage.session.get(null), chrome.storage.local.get(last)]);
-    const list = await profileRequest<ChatSummary[]>(id, token, chatCollection);
+    const list = await profileRequest<ChatSummary[]>(target, token, chatCollection);
     await prune(list, session, local[last]);
     setHistory(list);
     return list;
@@ -137,7 +138,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   }
 
   async function create(vacancy: Vacancy) {
-    const next = await profileRequest<ChatSummary>(id, token, chatCollection, vacancy);
+    const next = await profileRequest<ChatSummary>(target, token, chatCollection, vacancy);
     setHistory(items => [next, ...items]);
     select(next);
     setDescription("");
@@ -237,7 +238,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
         <input id="employer" maxLength={300} value={employer} onChange={event => setEmployer(event.target.value)} />
         <button type="submit" disabled={busy || !isVacancy(vacancy)}>Создать чат</button>
       </form>}
-    {chat && ready && <Conversation key={chat.id} id={id} token={token} chat={chat} simulated={simulated}
+    {chat && ready && <Conversation key={chat.id} target={target} token={token} chat={chat} simulated={simulated}
       tab={tab} onActivity={updateActivity}
       onExpired={() => {
         setHistory(items => items.filter(item => item.id !== chat.id));

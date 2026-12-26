@@ -2,8 +2,9 @@ import { build } from "esbuild";
 import { copyFile } from "node:fs/promises";
 
 await build({
-  entryPoints: ["packages/backend/handler.ts"],
-  outfile: "dist/backend/handler.cjs",
+  entryPoints: ["packages/backend/handler.ts", "packages/backend/cloud.ts"],
+  outdir: "dist/backend",
+  outExtension: { ".js": ".cjs" },
   define: { "import.meta.dirname": "__dirname" },
   bundle: true,
   platform: "node",

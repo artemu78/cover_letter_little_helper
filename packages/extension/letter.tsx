@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { letterLimit, type ChatSummary } from "@helper/contracts";
 import { insert } from "./insertion.ts";
-import { withDevice } from "./connection.ts";
+import { type Target, withDevice } from "./connection.ts";
 
 interface Props {
-  id: string;
+  target: Target;
   tab: chrome.tabs.Tab;
   chat: ChatSummary;
   storageKey: string;
@@ -19,7 +19,7 @@ interface Draft {
   revision: number;
 }
 
-export function Letter({ id, tab, chat, storageKey, saved, revision, busy, onSave }: Readonly<Props>) {
+export function Letter({ target, tab, chat, storageKey, saved, revision, busy, onSave }: Readonly<Props>) {
   const [draft, setDraft] = useState<Draft>();
   const [ready, setReady] = useState(false);
   const text = draft?.text ?? saved;
@@ -46,7 +46,7 @@ export function Letter({ id, tab, chat, storageKey, saved, revision, busy, onSav
     setDraft(next);
     setNotice("");
     void navigator.locks.request(storageKey, async () => {
-      if (next) return withDevice(id, () => chrome.storage.session.set({ [storageKey]: next }));
+      if (next) return withDevice(target, () => chrome.storage.session.set({ [storageKey]: next }));
       const current = (await chrome.storage.session.get(storageKey))[storageKey] as Draft | undefined;
       if (current?.revision === draft?.revision && current?.text === draft?.text) {
         await chrome.storage.session.remove(storageKey);

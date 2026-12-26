@@ -1,9 +1,9 @@
-import { db, deploymentState } from "./database.ts";
+import { db, deploymentState, owner } from "./database.ts";
 import { deleted, erase } from "./retention.ts";
 import { authorize, redeem, writeChecks } from "./devices.ts";
 import { conversation, decide, editLetter, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
-import { decisionRoute, letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isDeploymentId, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { decisionRoute, letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isDeploymentId, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health, type Event } from "@helper/contracts";
 import { consentKey, hasConsent } from "./consent.ts";
 import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
@@ -13,6 +13,7 @@ interface Request {
   path: string;
   headers: Record<string, string>;
   body?: string;
+  emit?: (event: Event) => void;
 }
 
 const headers = { "Content-Type": "application/json", "Cache-Control": "no-store" };
@@ -115,7 +116,7 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   if (route) {
     if (event.httpMethod !== (route[3] ? "GET" : "POST")) return reply(404, { error: "unknown" });
     const attempt = event.headers["x-attempt"];
-    const result = await conversation(session, route[1], route[3], body, attempt, event.headers["x-provider-key"]);
+    const result = await conversation(session, route[1], route[3], body, attempt, event.headers["x-provider-key"], event.emit);
     return reply(result.status, result.data);
   }
   if (event.httpMethod === "DELETE") {
@@ -132,7 +133,10 @@ async function dispatch(event: Request, id: string, authorization: string | unde
 }
 
 async function healthResponse(id: string, target: string) {
-  const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
+  const health: Health = {
+    version: 1, mode: owner ? "aws" : "local", owner, deploymentId: id,
+    capabilities: ["health", "interview", "letter"],
+  };
   if (target !== id && isDeploymentId(target) && await deleted(target)) {
     return reply(200, { ...health, deploymentId: target, deleted: true });
   }

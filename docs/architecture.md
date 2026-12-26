@@ -26,7 +26,7 @@ flowchart LR
 
 Use [SAM local start-api](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/using-sam-cli-local-start-api.html) with explicit local routes. Attach the function container to a private Docker network with [DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.UsageNotes.html) and a persistent volume. Bind the host API only to loopback. Use dummy AWS credentials and require the local database endpoint. Refuse startup if missing. Never inherit a real AWS profile, resolve cloud secrets or send CloudWatch logs in emulation. AI provider calls still use the internet. See [token pairing](security.md#pairing-and-revocation).
 
-Proposed cloud transport uses a [streaming Lambda Function URL](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html). Authenticate each request before processing. A public endpoint can incur invocation charges before rejection. Validate the invocation boundary before launch.
+Cloud transport uses a [streaming Lambda Function URL](https://docs.aws.amazon.com/lambda/latest/dg/configuration-response-streaming.html). Authenticate each request before processing. A public endpoint can incur invocation charges before rejection. Validate the invocation boundary before launch.
 
 ## Execution
 
