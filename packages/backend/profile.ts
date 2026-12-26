@@ -115,7 +115,8 @@ function markdown(profile: Profile) {
   for (const fact of profile.facts) {
     const role = fact.roleId ? " · Роль №" + numbers.get(fact.roleId) : "";
     const status = fact.confirmed ? "Подтверждён" : "Не подтверждён";
-    lines.push("- " + numbers.get(fact.id) + ". " + factLabels[fact.kind] + " — " + escape(fact.value) +
+    const topic = fact.negative && fact.requirement ? " · Нет опыта по требованию «" + escape(fact.requirement) + "»" : "";
+    lines.push("- " + numbers.get(fact.id) + ". " + factLabels[fact.kind] + " — " + escape(fact.value) + topic +
       " · " + fact.disclosure + " · " + status + role);
   }
   lines.push("", "## Профессиональные истории", "");

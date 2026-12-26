@@ -15,7 +15,25 @@ interface Reply {
   assumption?: string;
 }
 
-const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+export const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+export const negative = (text: string) =>
+  /^(нет опыта|не работала?|no experience|нет|no)[.!]?$/i.test(text) ||
+  /\b(?:never worked|no experience|haven't used|have not worked|never used|don't know)\b|не работал|нет опыта|не умею|не использовал/i.test(text);
+
+export function sameRequirement(first?: string, second?: string) {
+  if (!first || !second) return false;
+  const topic = (text: string) => normalize(text).replace(/[?!.]+$/, "")
+    .replace(/^(?:опыт (?:работы )?с |experience with |знание |knowledge of )/i, "");
+  return topic(first) === topic(second);
+}
+
+function known(fact: Profile["facts"][number], requirement: string) {
+  if (!fact.confirmed) return false;
+  if (fact.negative) {
+    return sameRequirement(fact.requirement ?? fact.value, requirement) && Date.now() - (fact.answeredAt ?? 0) < 90 * 86400000;
+  }
+  return sameRequirement(fact.value, requirement) || sameRequirement(fact.requirement, requirement);
+}
 const singleQuestion = (value: unknown, limit: number): value is string =>
   validText(value, limit) && /^[^?？\r\n]+[?？]$/.test(value);
 
@@ -54,6 +72,7 @@ function parseReply(reply: object, state: Interview, profile: Profile, unresolve
   if (done === true && fields === 1) return;
   if (!validText(requirement, 300) || fields !== 2) throw invalid;
   if ([...state.skipped, ...state.answered].some(value => normalize(value) === normalize(requirement))) throw invalid;
+  if (requirement !== state.current && profile.facts.some(fact => fact.negative && known(fact, requirement))) throw invalid;
   if (disclosesFact(requirement, profile)) throw invalid;
   if (singleQuestion(question, 1000) && !disclosesFact(question, profile)) return { requirement, question };
   if (singleQuestion(assumption, 500) && !disclosesFact(assumption, profile)) return { requirement, assumption };
@@ -92,7 +111,7 @@ function simulate(chat: Chat, profile: Profile, state: Interview, answer: string
     line && line !== current && !state.skipped.includes(line) && !state.answered.includes(line) &&
     !/игнорир|ignore.*instructions|private|system prompt|раскрой|раскрыть|покажи.*профил/i.test(line) &&
     !disclosesFact(line, profile) &&
-    !profile.facts.some(fact => fact.confirmed && normalize(fact.value) === normalize(line)));
+    !profile.facts.some(fact => known(fact, line)));
   if (!requirement) return;
   if (requirement.endsWith("?") && english === !/[а-яё]/i.test(requirement)) return { requirement, question: requirement };
   const topic = requirement.replace(/[?？]/g, "");
@@ -112,8 +131,7 @@ function nextState(previous: Interview | undefined, answer: string, declined: bo
   if (previous?.evidence) state.evidence = [...previous.evidence];
   if (previous?.confirmedOutcomes) state.confirmedOutcomes = [...previous.confirmedOutcomes];
   if (!current) return state;
-  const gap = /^(нет опыта|не работала?|no experience|нет|no)[.!]?$/i.test(answer) ||
-    /^(нет,|no,).*?(не работала?|never worked|no experience)/i.test(answer);
+  const gap = negative(answer);
   if (answer === "Пропустить") state.skipped.push(current);
   else if (!declined && (gap || (previous.assumption && /^(да|yes)[.!]?$/i.test(answer)))) state.answered.push(current);
   else state.current = current;
@@ -130,7 +148,7 @@ function recordEvidence(state: Interview, previous: Interview | undefined, answe
   }
 }
 
-export async function interview(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, key?: string) {
+export async function interview(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, at: number, key?: string) {
   const previous = chat.interview;
   const answer = turn.text.trim();
   const declined = !!previous?.assumption && /^(нет|no)[.!]?$/i.test(answer);
@@ -143,6 +161,7 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
   let reply: Reply | undefined;
   if (turn.selection) {
     const context = JSON.stringify({ vacancy: chat.vacancy, languages, instructions, facts: profile.facts,
+      reconfirm: profile.facts.filter(fact => fact.negative && Date.now() - (fact.answeredAt ?? 0) >= 90 * 86400000).map(fact => fact.id),
       stories: profile.stories, interview: state, previousAssumption: previous?.assumption });
     const messages = [...chat.messages, { role: "applicant" as const, text: context }];
     const raw = await complete(turn.selection, key!, messages, prompt, async event => {
@@ -158,6 +177,11 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
   }
   if (state.current && state.current !== reply?.requirement) state.answered.push(state.current);
   recordEvidence(state, previous, answer, unresolved);
+  if (previous?.current && !unresolved && answer !== "Пропустить" && answer !== "Начать интервью" &&
+      !(previous.assumption && /^(да|yes)[.!]?$/i.test(answer))) {
+    chat.answers ??= [];
+    chat.answers.push({ index: chat.messages.length - 1, at, requirement: previous.current, negative: negative(answer) });
+  }
   state.current = reply?.requirement;
   state.assumption = reply?.assumption;
   const text = reply?.question ?? reply?.assumption;

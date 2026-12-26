@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   decisions, supportsSimulation, type Decision, generateNow, chatsPath, endpoint, operationPath, languages, simulatorLanguages, type Language, type LanguageChoices,
-  type Event, type Status, type Turn, type Chat, type ChatSummary,
+  type Event, type Status, type Turn, type Chat, type ChatSummary, type LearningDecision, type Merge,
 } from "@helper/contracts";
 import { Letter } from "./letter.tsx";
 import { savedModel, verify } from "./connection.ts";
@@ -49,7 +49,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   const blocked = busy || unsupported;
   const decision = status?.decision?.kind;
 
-  async function request(path: string, turn?: Turn | { text: string; expectedRevision: number }, apiKey?: string) {
+  async function request(path: string, turn?: Turn | LearningDecision | { text: string; expectedRevision: number }, apiKey?: string) {
     let method = turn ? "POST" : "GET";
     if (path.endsWith("/letter")) method = "PATCH";
     const response = await fetch(endpoint + path, {
@@ -271,6 +271,64 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     </label>;
   }
 
+  async function decide(action: LearningDecision["action"], candidate: string, batch?: Merge) {
+    if (!status || running.current) return;
+    running.current = true;
+    setBusy(true);
+    setProgress("Обновляем профиль…");
+    try {
+      await verifyCapabilities();
+      const selected = batch?.selection && !batch.candidates ? await savedModel(id) : undefined;
+      if (batch?.selection && !batch.candidates &&
+          (selected?.provider !== batch.selection.provider || selected.model !== batch.selection.model)) {
+        setProgress("Выберите исходную модель для повторного анализа ответов.");
+        return;
+      }
+      const result = await request(chatsPath + chatId + "/decisions", {
+        action, id: candidate, expectedRevision: status.revision, selection: selected && batch?.selection,
+      }, selected?.apiKey);
+      if (!result.ok) throw new Error("Profile update failed");
+      const saved = await result.json() as Chat;
+      if (!mounted.current) return;
+      setStatus(saved);
+      onActivity(saved.expires);
+      setProgress(action === "decline" ? "Факт пропущен" : "Решение сохранено");
+    } catch {
+      setFailed(true);
+      setProgress("Проверьте статус обновления профиля.");
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+  }
+
+  function learning() {
+    if (!status || status.active || failed) return null;
+    return <>
+      {status.merges?.map(batch => <div key={batch.letter}>
+        <p>Письмо сохранено. Обновление профиля ожидает завершения.</p>
+        <button type="button" disabled={busy} onClick={() => void decide("retry", batch.letter, batch)}>
+          Повторить обновление профиля
+        </button>
+      </div>)}
+      {status.reviews?.map(({ fact, target, conflict, linked }) => <div key={fact.id} className="fact">
+        <p>{conflict ? "Уточните факт в профиле" : "Сохранить в профиле опыта?"}</p>
+        {conflict && target && <p>В профиле — {target.value}</p>}
+        <p>{fact.negative && fact.requirement && <span>{fact.requirement} — </span>}{fact.value}</p>
+        {fact.sensitive && <small>Уровень раскрытия — Private. Разрешение на включение в письмо даётся отдельно.</small>}
+        {linked && <p>Измените факт и проверьте связанные истории в редакторе профиля.</p>}
+        <div className="decisions">
+          {!linked && <button type="button" disabled={busy} onClick={() => void decide(conflict ? "replace" : "save", fact.id)}>
+            {conflict ? "Заменить факт" : "Сохранить факт"}
+          </button>}
+          <button type="button" disabled={busy} onClick={() => void decide("decline", fact.id)}>
+            {linked ? "Закрыть уточнение" : conflict ? "Оставить прежний" : "Не сохранять"}
+          </button>
+        </div>
+      </div>)}
+    </>;
+  }
+
   function actions() {
     if (failed) return <button type="button" onClick={() => void run()}>Проверить статус</button>;
     if (status && "events" in status && status.events.at(-1)?.type === "error") {
@@ -329,6 +387,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     {status?.warning && <p role="alert">{status.warning}</p>}
     {status?.letter && status.vacancy && <Letter tab={tab} chat={chat} storageKey={key + "/letter"}
       saved={status.letter.text} revision={status.revision} busy={busy} onSave={saveLetter} />}
+    {learning()}
     {actions()}
   </section>;
 }

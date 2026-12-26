@@ -10,7 +10,7 @@ await build({
   target: "node22",
 });
 
-for (const prompt of ["cv.md", "interview.md", "letter.md"]) {
+for (const prompt of ["cv.md", "interview.md", "letter.md", "learning.md"]) {
   await copyFile("packages/backend/" + prompt, "dist/backend/" + prompt);
 }
 

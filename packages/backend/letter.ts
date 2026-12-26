@@ -4,15 +4,15 @@ import { join } from "node:path";
 import {
   generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn, type Preferences,
 } from "@helper/contracts";
-import { decodeReply, disclosesFact, interview } from "./interview.ts";
+import { decodeReply, disclosesFact, interview, negative } from "./interview.ts";
 import { ProviderFailure, complete, providerTimeout } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
 type Emit = Parameters<typeof complete>[4];
-const damaging = (text: string) =>
+export const damaging = (text: string) =>
   /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|не удалось|не смог|не знаю|не имеет опыта/i.test(text) ||
   /failed|fired|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
-const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
+export const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
 const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
 function applyDecision(chat: Chat, turn: Turn, version: number) {
@@ -40,8 +40,8 @@ function applyDecision(chat: Chat, turn: Turn, version: number) {
   }
 }
 
-function names(fact: Fact) {
-  const tokens = fact.value.match(/[\p{L}\d-]+/gu) ?? [];
+function names(value: string) {
+  const tokens = value.match(/[\p{L}\d-]+/gu) ?? [];
   return tokens.filter((word, index) => {
     if (tokens.length === 1) return true;
     if (!/^\p{Lu}/u.test(word)) return false;
@@ -57,7 +57,7 @@ function variants(name: string) {
 }
 
 function evidence(chat: Chat, profile: Profile) {
-  const eligible = profile.facts.filter(fact => fact.confirmed && !damaging(fact.value) && !sensitive.test(fact.value));
+  const eligible = profile.facts.filter(fact => fact.confirmed && !fact.negative && !damaging(fact.value) && !sensitive.test(fact.value));
   const asked = eligible.filter(fact => fact.disclosure === "Ask first");
   const permission = (fact: Fact) => chat.permissions?.find(item => item.fingerprint === fingerprint(fact));
   const permitted = eligible.filter(fact => fact.disclosure === "Public" ||
@@ -65,14 +65,30 @@ function evidence(chat: Chat, profile: Profile) {
   const ids = new Set(permitted.map(fact => fact.id));
   const blockedStories = profile.stories.filter(story => !story.factIds.every(id => ids.has(id)));
   const blockedText = blockedStories.map(story => story.text.trim().toLowerCase());
-  const publicNames = new Set(permitted.flatMap(names));
+  const publicNames = new Set(permitted.flatMap(fact => names(fact.value)));
   const hidden = profile.facts.filter(fact => !ids.has(fact.id));
-  const restrictedNames = new Set(hidden.flatMap(names).filter(name => !publicNames.has(name)).flatMap(variants));
-  const safe = (text: string) => !damaging(text) && !disclosesFact(text, profile, ids) &&
+  const blockedAnswers = new Set(chat.declined);
+  for (const review of chat.reviews ?? []) blockedAnswers.add(review.answer);
+  for (const batch of chat.merges ?? []) {
+    for (const answer of chat.answers ?? []) {
+      if (answer.index >= batch.from && answer.index <= batch.through) blockedAnswers.add(answer.index);
+    }
+  }
+  for (const link of chat.links ?? []) {
+    if (!permitted.some(fact => fact.id === link.factId && fact.value === link.value)) blockedAnswers.add(link.answer);
+  }
+  const restricted = [...hidden.map(fact => fact.value), ...blockedStories.map(story => story.text)];
+  for (const index of blockedAnswers) {
+    const text = chat.messages[index].text.trim();
+    restricted.push(text);
+    blockedText.push(text.toLowerCase());
+  }
+  const restrictedNames = new Set(restricted.flatMap(names).filter(name => !publicNames.has(name)).flatMap(variants));
+  const safe = (text: string) => !damaging(text) && !negative(text) && !disclosesFact(text, profile, ids) &&
     !blockedText.some(value => text.toLowerCase().includes(value)) &&
     !text.toLowerCase().split(/[^\p{L}\d-]+/u).some(word => restrictedNames.has(word));
   const usable = (text: string) => safe(text) && !sensitive.test(text);
-  const stories = profile.stories.filter(story => usable(story.text));
+  const stories = profile.stories.filter(story => story.factIds.every(id => ids.has(id)) && usable(story.text));
   const answers = chat.interview?.evidence?.filter(usable) ?? [];
   const confirmedOutcomes = chat.interview?.confirmedOutcomes?.filter(usable) ?? [];
   const available = asked.filter(fact => !permission(fact));
@@ -191,14 +207,18 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
   return chat.letter.text;
 }
 
-export async function respond(chat: Chat, turn: Turn, profile: Profile, preferences: Preferences, emit: Emit, lease: number, key?: string) {
+export async function respond(chat: Chat, turn: Turn, profile: Profile, preferences: Preferences, emit: Emit, lease: number, at: number, key?: string) {
   const { instructions, version } = preferences;
   chat.languages = turn.languages ?? chat.languages ?? { interview: "auto", letter: "auto" };
   chat.interview ??= { skipped: [], answered: [] };
   if (!chat.decision && !chat.letter && turn.text.trim() !== generateNow) {
-    const result = await interview(chat, turn, profile, instructions, emit, key);
+    const result = await interview(chat, turn, profile, instructions, emit, at, key);
     chat.interview = result.state;
     if (result.text) return result.text;
+  }
+  if (chat.decision?.kind === "question" && turn.text.trim() !== generateNow) {
+    chat.answers ??= [];
+    chat.answers.push({ index: chat.messages.length - 1, at, negative: negative(turn.text.trim()) });
   }
   applyDecision(chat, turn, version);
   delete chat.interview.current;

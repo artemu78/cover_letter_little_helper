@@ -3,12 +3,13 @@ import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
 import { legacyPrompt } from "./interview.ts";
 import {
-  decisions, letterLimit, validText, languages, supportsSimulation, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
-  type Chat, type Event, type Message, type Turn, type Profile,
+  decisions, letterLimit, validText, validId, languages, supportsSimulation, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  type Chat, type Event, type Message, type Turn, type Profile, type Merge, type LearningDecision,
 } from "@helper/contracts";
 import { respond } from "./letter.ts";
 import { hasConsent } from "./consent.ts";
-import { readProfile } from "./profile-store.ts";
+import { profileWrites, readProfile } from "./profile-store.ts";
+import { extract, markMerge, merge } from "./learning.ts";
 import { complete, ProviderFailure, providerTimeout } from "./providers.ts";
 import { chunks, db, TableName } from "./database.ts";
 import type { authorize } from "./devices.ts";
@@ -16,6 +17,8 @@ import type { authorize } from "./devices.ts";
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
 type Update = Omit<Event, "chatId" | "operationId" | "sequence">;
 interface Operation {
+  started?: number;
+  answeredAt?: number;
   turn: Turn;
   attempt: string;
   lease: number;
@@ -262,8 +265,9 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
   chat.calls++;
   // Finishing an interview can require a second call to draft the letter.
   const budget = chat.vacancy && turn.selection ? 2 * providerTimeout + 6000 : 15000;
+  const prior = turn.retryOf && await readOperation(chatId, turn.retryOf);
   const op: Operation = {
-    turn, attempt, lease: now + budget,
+    turn, attempt, started: now, answeredAt: prior ? prior.answeredAt ?? prior.started ?? now : now, lease: now + budget,
     events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
   };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
@@ -298,7 +302,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
 
   const next = structuredClone(chat);
   const generate = (messages: Message[]) => {
-    if (chat.vacancy && profile) return respond(next, turn, profile, session.preferences, emit, op.lease, providerKey);
+    if (chat.vacancy && profile) return respond(next, turn, profile, session.preferences, emit, op.lease, op.answeredAt!, providerKey);
     if (!turn.selection) return simulate(messages, emit);
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
@@ -309,6 +313,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
     next.messages = output.messages;
+    markMerge(next, chat, turn.selection, Date.now() + providerTimeout + 2000);
     chat = next;
   } catch (error) {
     failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure } : uncertain;
@@ -323,6 +328,10 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     chat.revision++;
   }
   await emit(failure ?? { type: "done" });
+  const batch = chat.merges?.at(-1);
+  if (!failure && batch?.letter === turn.operationId) {
+    await enrich(session, chatId, chat, batch, providerKey, op.started! + 20000);
+  }
   return { status: 200, data: op.events };
 }
 
@@ -362,4 +371,84 @@ async function readOperation(chatId: string, id: string): Promise<Operation> {
     TransactItems: [{ Get: { TableName, Key: operationKey(chatId, id) } }],
   }));
   return JSON.parse(result.Responses![0].Item!.data.S!);
+}
+
+async function saveLearning(session: Session, chatId: string, before: Chat, next: Chat, profile?: Profile, updated?: Profile) {
+  const writes: TransactWriteItem[] | false = updated ? profileWrites(session, profile!, updated) : [{ ConditionCheck: session.access }];
+  if (!writes) throw new Error("Profile too large");
+  next.revision++;
+  writes.push(...putChat(chatId, next, before.revision, chunks(before).length));
+  await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
+}
+
+async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge, key?: string, deadline = Infinity) {
+  let candidates = batch.candidates;
+  try {
+    if (batch.selection && Date.now() + providerTimeout + 1000 > deadline) throw new Error("Insufficient time");
+    let profile = await readProfile(session);
+    if (!candidates) {
+      candidates = await extract(chat, batch, profile, usage => addUsage(chat, { type: "usage", usage }), key);
+      if (batch.selection) profile = await readProfile(session);
+    }
+    const next = structuredClone(chat);
+    next.merges = next.merges!.filter(item => item.letter !== batch.letter);
+    const updated = merge(next, profile, candidates);
+    await saveLearning(session, chatId, chat, next, profile, updated);
+  } catch {
+    // The letter is already durable. Preserve validated candidates for a write-only retry.
+    const result = await loadChat(chatId);
+    if (!("chat" in result)) return;
+    const pending = structuredClone(result.chat);
+    const retry = pending.merges?.find(item => item.letter === batch.letter);
+    if (!retry || retry.lease !== batch.lease) return;
+    delete retry.lease;
+    retry.candidates = candidates;
+    if (pending.revision === chat.revision) pending.usage = chat.usage;
+    await saveLearning(session, chatId, result.chat, pending);
+  }
+}
+
+async function retryLearning(session: Session, chatId: string, chat: Chat, decision: LearningDecision, key?: string) {
+  const batch = chat.merges?.find(item => item.letter === decision.id);
+  if (!batch || (batch.lease ?? 0) > Date.now()) return conflict;
+  if (batch.selection && !batch.candidates) {
+    if (!isProviderKey(key) || !isSelection(decision.selection) ||
+        batch.selection.provider !== decision.selection.provider || batch.selection.model !== decision.selection.model ||
+        JSON.stringify(chat).includes(key)) return conflict;
+    if (!await hasConsent(session, batch.selection.provider)) return { status: 403, data: { error: "consentRequired" } };
+  }
+  const claimed = structuredClone(chat);
+  const pending = claimed.merges!.find(item => item.letter === batch.letter)!;
+  pending.lease = Date.now() + providerTimeout + 2000;
+  await saveLearning(session, chatId, chat, claimed);
+  await enrich(session, chatId, claimed, pending, key);
+  return restoreChat(chatId);
+}
+
+export async function decide(session: Session, chatId: string, body: unknown, key?: string) {
+  const decision = body as LearningDecision;
+  if (!decision || !validId(decision.id) || !Number.isSafeInteger(decision.expectedRevision) ||
+      !["save", "replace", "decline", "retry"].includes(decision.action)) {
+    return { status: 400, data: { error: "invalid" } };
+  }
+  const result = await loadChat(chatId);
+  if (!("chat" in result)) return result;
+  const { chat } = result;
+  if (chat.revision !== decision.expectedRevision || chat.active) return conflict;
+  if (decision.action === "retry") return retryLearning(session, chatId, chat, decision, key);
+  const review = chat.reviews?.find(item => item.fact.id === decision.id);
+  if (!review || (decision.action !== "decline" && (review.linked || review.conflict !== (decision.action === "replace")))) return conflict;
+  const next = structuredClone(chat);
+  next.reviews = next.reviews!.filter(item => item.fact.id !== decision.id);
+  next.expires = Date.now() + 86400000;
+  if (decision.action === "decline") {
+    next.declined ??= [];
+    next.declined.push(review.answer);
+    await saveLearning(session, chatId, chat, next);
+  } else {
+    const profile = await readProfile(session);
+    const updated = merge(next, profile, [{ ...review, conflict: false, approved: true }]);
+    await saveLearning(session, chatId, chat, next, profile, updated);
+  }
+  return restoreChat(chatId);
 }

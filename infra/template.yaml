@@ -101,6 +101,11 @@ Resources:
           Properties:
             Path: /v1/chats/{chatId}/letter
             Method: PATCH
+        Decisions:
+          Type: Api
+          Properties:
+            Path: /v1/chats/{chatId}/decisions
+            Method: POST
         Turn:
           Type: Api
           Properties:

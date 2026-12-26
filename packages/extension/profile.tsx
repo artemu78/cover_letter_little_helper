@@ -49,6 +49,7 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
             </select>
           </label>
         </>}
+        {fact.negative && <p>Нет опыта · {fact.requirement}</p>}
         <label>{label}
           <textarea required rows={2} maxLength={4000} value={fact.value} disabled={proposal?.decision === "keep"}
             onChange={event => changeFact(fact.id, { value: event.target.value })} />
@@ -193,7 +194,12 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
     {profile && !draft && <>
       {profile.version > 0 && <div className="profile-actions">
         <small>Версия {profile.version} · {profile.facts.length} фактов</small>
-        <button type="button" disabled={busy} onClick={() => setDraft(profile)}>Посмотреть и изменить профиль</button>
+        <button type="button" disabled={busy} onClick={() => void run(async () => {
+          const current = await profileRequest<Profile>(id, token, profilePath);
+          setProfile(current);
+          onLoad(current);
+          setDraft(current);
+        })}>Посмотреть и изменить профиль</button>
         <button type="button" disabled={busy} onClick={() => void run(download)}>Скачать Markdown со всеми фактами</button>
       </div>}
       <label htmlFor="cv">{profile.version ? "Заменить CV (PDF или DOCX)" : "CV (PDF или DOCX)"}</label>
