@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { chatCollection, isVacancy, type ChatSummary, type Vacancy } from "@helper/contracts";
-import { type Target, scope, confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
+import { type Target, scope, pastedFor, confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
 import { capture, captureKey, identify } from "./vacancy.ts";
 import { Conversation } from "./conversation.tsx";
 
@@ -66,7 +66,7 @@ function VacancyChat({ tab, target, token, ready, simulated }: Readonly<Navigati
     const candidates = new Map<string, string>();
     for (const name of Object.keys(session)) {
       if (name.startsWith(prefix)) candidates.set(name, name.slice(prefix.length).split("/")[1]);
-      if (!name.startsWith("pasted/") || !name.endsWith("/" + id)) continue;
+      if (!pastedFor(name, target)) continue;
       const previous = session[name] as { id: string } | undefined;
       if (previous?.id) candidates.set(name, previous.id);
     }

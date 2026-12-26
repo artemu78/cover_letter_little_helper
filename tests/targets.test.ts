@@ -19,6 +19,7 @@ function deferred() {
 async function setup(t: import("node:test").TestContext) {
   const { browser, panelUrl } = await launchExtension(t, "", [], [cloud, other]);
   let offline = false;
+  let deleted = false;
   const created = new Set<string>();
   const turn = deferred();
   const release = deferred();
@@ -37,7 +38,7 @@ async function setup(t: import("node:test").TestContext) {
       if (offline) return route.abort();
       if (url.pathname === "/health") {
         assert.equal(route.request().headers().authorization, undefined);
-        return route.fulfill({ json: { ...health, mode: "aws", owner: url.origin === other ? "000000000000" : owner } });
+        return route.fulfill({ json: { ...health, mode: "aws", ...(deleted && { deleted: true }), owner: url.origin === other ? "000000000000" : owner } });
       }
       if (url.pathname === "/v1/pair") return route.fulfill({ json: { token: "c".repeat(96) } });
       assert.equal(route.request().headers().authorization, "Bearer " + "c".repeat(96));
@@ -77,7 +78,7 @@ async function setup(t: import("node:test").TestContext) {
     assert.match(await page.locator("main").innerText(), new RegExp(owner));
     assert.ok((await page.locator("main").innerText()).includes(origin));
   }
-  return { page, button, preview, instructions, requests, paths, turn, release, stop: () => { offline = true; } };
+  return { page, button, preview, instructions, requests, paths, turn, release, retire: () => { deleted = true; }, stop: () => { offline = true; } };
 }
 
 test("canceling AWS activation preserves the local connection without contacting AWS", async t => {
@@ -142,4 +143,46 @@ test("a switch during a local turn keeps the operation and its draft on the orig
   await button("Проверить подключение").click();
   await page.getByLabel("Сообщение").waitFor();
   assert.equal(await page.getByLabel("Сообщение").inputValue(), "Локальный ответ");
+});
+
+test("an AWS recheck verifies the active target and a retired target clears only its own records", async t => {
+  const { page, button, preview, instructions, retire } = await setup(t);
+  const accept = () => button("Понимаю, подключиться к AWS").click();
+  await preview();
+  await accept();
+  await page.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await button("Подключить устройство").click();
+  await instructions.waitFor();
+  const verified = page.waitForResponse(response => response.url() === cloud + "/health", { timeout: 4000 });
+  await button("Проверить подключение").click();
+  await verified;
+  await page.getByText("Подключено").waitFor();
+  await button("Локальная эмуляция AWS").click();
+  await page.getByLabel("Идентификатор развёртывания").fill(id);
+  await button("Проверить подключение").click();
+  await instructions.waitFor();
+  retire();
+  await preview();
+  await accept();
+  await page.getByText("Данные удалены.").waitFor();
+  await button("Отмена").click();
+  assert.equal(await instructions.inputValue(), "Локально");
+  const stored = await page.evaluate(() => chrome.storage.local.get(null));
+  assert.ok(!(cloud + "/" + id in stored));
+  assert.ok(endpoint + "/" + id in stored);
+});
+
+test("local history pruning preserves pasted cloud chats with the same deployment ID", async t => {
+  const { page, instructions } = await setup(t);
+  const cloudKey = "pasted/1/" + cloud + "/" + id;
+  const localKey = "pasted/1/" + id;
+  await page.evaluate(keys => chrome.storage.session.set({
+    [keys.cloudKey]: { id: "expired" }, [keys.localKey]: { id: "expired" },
+  }), { cloudKey, localKey });
+  await page.route(endpoint + "/v1/chats/expired", route => route.fulfill({ status: 410, json: { error: "expired" } }));
+  await page.reload();
+  await instructions.waitFor();
+  await page.waitForFunction(async key => !(key in await chrome.storage.session.get(key)), localKey);
+  const stored = await page.evaluate(() => chrome.storage.session.get(null));
+  assert.deepEqual(stored[cloudKey], { id: "expired" });
 });

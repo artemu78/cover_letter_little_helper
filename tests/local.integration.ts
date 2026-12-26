@@ -209,6 +209,27 @@ test("live vacancy history is shared by authenticated devices", devices, async t
   assert.deepEqual((history.data as unknown[]).find(item => (item as { id: string }).id === chat.id), chat);
 });
 
+test("concurrent chats keep their answers and operation histories separate", devices, async t => {
+  const device = owner("pair", "Concurrent chats");
+  t.after(() => owner("revoke", device.deviceId));
+  const { token } = (await api("POST", "pair", { code: device.code })).data as { token: string };
+  const chats = ["Первый ответ", "Второй ответ"].map(text => ({
+    path: "chats/legacy-" + crypto.randomUUID(),
+    turn: { operationId: crypto.randomUUID(), expectedRevision: 0, action: "answer", text },
+  }));
+  const replies = await Promise.all(chats.map(({ path, turn }) => api("POST", path + "/turns", turn, token)));
+  for (const [index, { path, turn }] of chats.entries()) {
+    assert.equal(replies[index].status, 200);
+    const result = await api("GET", path + "/operations/" + turn.operationId, undefined, token);
+    assert.equal(result.status, 200);
+    const saved = result.data as import("../packages/contracts/chat.ts").Status;
+    assert.equal(saved.calls, 1);
+    assert.equal(saved.messages[0].text, turn.text);
+    assert.equal(saved.events.at(-1)?.type, "done");
+    assert.equal((await api("GET", path + "/operations/" + chats[1 - index].turn.operationId, undefined, token)).status, 404);
+  }
+});
+
 test("a disconnected turn commits once and rejects changed input and stale revisions", devices, async t => {
   const device = owner("pair", "Conversation");
   t.after(() => owner("revoke", device.deviceId));
@@ -219,6 +240,7 @@ test("a disconnected turn commits once and rejects changed input and stale revis
   const path = "chats/" + chatId;
   const post = (body: unknown) => api("POST", path + "/turns", body, token);
   const status = () => api("GET", path + "/operations/" + operationId, undefined, token);
+  const started = Date.now();
   const first = await new Promise<string>((resolve, reject) => {
     const req = request(endpoint + "/v1/" + path + "/turns", {
       ca, method: "POST", headers: { "X-Deployment-Id": expected, Authorization: "Bearer " + token },
@@ -237,6 +259,11 @@ test("a disconnected turn commits once and rejects changed input and stale revis
     req.end(JSON.stringify(turn));
   });
   assert.equal(JSON.parse(first).type, "progress");
+  // The simulator emits two deltas 1.2 s apart. An immediate status read
+  // distinguishes live progress from a fully buffered reply.
+  const firstByteMs = Date.now() - started;
+  const initial = (await status()).data as import("../packages/contracts/chat.ts").Status;
+  assert.equal(initial.active, operationId, "Progress arrived after completion (" + firstByteMs + " ms)");
   // Recover through status before replaying. An in-flight duplicate may return a partial event list.
   for (let attempt = 0; attempt < 30; attempt++) {
     const current = (await status()).data as import("../packages/contracts/chat.ts").Status;

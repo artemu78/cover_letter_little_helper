@@ -42,6 +42,8 @@ function CloudSetup({ activate, cancel, busy }: Readonly<{
   </section>;
 }
 
+const localNotice = "Требуется запущенный локальный сервер. Эмуляция не использует облачные ресурсы AWS. Запросы к ИИ могут быть платными.";
+
 function Panel() {
   const [active, setActive] = useState<Target>();
   const [setup, setSetup] = useState<"local" | "aws">();
@@ -56,11 +58,9 @@ function Panel() {
   const [confirming, setConfirming] = useState(false);
   const connection = useRef(0);
 
-  function cleared() {
-    connection.current++;
-    setChecking(false);
-    setId("");
-    setActive(undefined);
+  function reset(target?: Target) {
+    setId(target?.id ?? "");
+    setActive(target);
     setCode("");
     setVerified(false);
     setDraft(undefined);
@@ -68,13 +68,20 @@ function Panel() {
     setProfile(undefined);
     setConfirming(false);
     setSetup(undefined);
+  }
+
+  function cleared() {
+    connection.current++;
+    setChecking(false);
+    reset();
     setStatus("Данные удалены.");
   }
 
   async function confirmLocalDeletion(target: Target) {
     try {
       await clearDeployment(target);
-      cleared();
+      if (active && key(active) === key(target)) cleared();
+      else setStatus("Данные удалены.");
     } catch {
       setStatus("Не удалось очистить данные устройства. Проверьте подключение ещё раз.");
     }
@@ -115,14 +122,7 @@ function Panel() {
       if (action === "switch") {
         await selectTarget(target);
         if (connection.current !== attempt) return;
-        setActive(target);
-        setId(target.id);
-        setSetup(undefined);
-        setConfirming(false);
-        setDraft(undefined);
-        setCode("");
-        setModel(undefined);
-        setProfile(undefined);
+        reset(target);
       }
       if (action === "pair") {
         setVerified(true);
@@ -136,7 +136,7 @@ function Panel() {
       connected(result, action === "save");
     } catch (error) {
       if (connection.current !== attempt) return;
-      if (error instanceof DeletedDeployment && action !== "switch") return await confirmLocalDeletion(target);
+      if (error instanceof DeletedDeployment) return await confirmLocalDeletion(target);
 
       setStatus(error instanceof ConnectionError ? error.message :
         "Сервер недоступен. Проверьте запуск и доверие к сертификату.");
@@ -175,6 +175,10 @@ function Panel() {
 
   function check(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (active?.owner && !setup) {
+      void connect(active, "check");
+      return;
+    }
     const entered = String(new FormData(event.currentTarget).get("deployment")).trim();
     if (!isDeploymentId(entered)) {
       setStatus("Скопируйте идентификатор из терминала, где запущен сервер.");
@@ -197,7 +201,7 @@ function Panel() {
       <h1>Локальная эмуляция AWS</h1>
       <p>Рекомендуем для начала. Аккаунт AWS не нужен.</p>
       <p>Во время работы держите запущенными Docker и локальный сервер SAM.</p>
-      <p>Эмуляция не использует облачные ресурсы AWS.</p>
+      <p>{localNotice}</p>
     </>}
     <code>{active?.origin ?? endpoint}</code>
     {!setup && <button type="button" disabled={checking} onClick={() => setSetup("aws")}>
@@ -209,7 +213,7 @@ function Panel() {
     {setup === "aws" && <CloudSetup busy={checking} cancel={cancelSetup}
       activate={target => void connect(target, "switch")} />}
     {setup === "local" && <section>
-      <p>Требуется запущенный локальный сервер. Эмуляция не использует облачные ресурсы AWS. Запросы к ИИ могут быть платными.</p>
+      <p>{localNotice}</p>
       <code>{endpoint}</code>
       <form onSubmit={check}>
         <label htmlFor="local-id">Идентификатор развёртывания</label>

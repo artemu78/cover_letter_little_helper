@@ -16,6 +16,11 @@ export interface Target {
 export const key = (target: Target) => target.origin + "/" + target.id;
 // Preserve existing local CV, history and draft keys.
 export const scope = (target: Target) => target.origin === endpoint ? target.id : key(target);
+export function pastedFor(name: string, target: Target) {
+  const [prefix, tabId, ...deployment] = name.split("/");
+  return prefix === "pasted" && !!tabId && deployment.join("/") === scope(target);
+}
+
 const selected = endpoint + "/selected";
 export class ConnectionError extends Error {}
 
@@ -112,7 +117,7 @@ export async function clearDeployment(target: Target) {
     const session = await chrome.storage.session.get(null);
     const prefix = key(target) + "/conversation/";
     const drafts = Object.keys(session).filter(name => name.startsWith(prefix) ||
-      (name.startsWith("pasted/") && name.endsWith("/" + scope(target))));
+      pastedFor(name, target));
     await chrome.storage.session.remove(drafts);
     await navigator.locks.request(selected, async () => {
       const active = await savedTarget();
