@@ -94,6 +94,16 @@ const key = (name: string) => ({ name: { S: name } });
 const operationKey = (chatId: string, id: string) => key("operation#" + chatId + "#" + id);
 const conflict = { status: 409, data: { error: "conflict" } };
 const missing = { status: 404, data: { error: "unknown" } };
+const historyFull = { status: 413, data: { error: "historyFull" } };
+const transactionLimit = 4 * 1024 * 1024;
+const bytes = (value: object) => Buffer.byteLength(JSON.stringify(value));
+
+// Keep half the transaction free for the reply, streamed events, learning
+// metadata and DynamoDB item overhead. A SHA-256 fingerprint takes 67 JSON bytes.
+function fitsTurn(chat: Chat, turn: Turn, profile?: Profile) {
+  const fingerprints = chat.vacancy ? (profile?.facts.length ?? 0) * 67 : 0;
+  return bytes(chat) + bytes(turn) + fingerprints <= transactionLimit / 2;
+}
 const terminal = (op: Operation) => ["done", "error"].includes(op.events.at(-1)!.type);
 const running = (op: Operation, now: number) => !terminal(op) && op.lease > now;
 const uncertain = { type: "error", uncertain: true } as const;
@@ -295,20 +305,20 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
 // Learning from a preceding letter can commit while a revision is streaming.
 // Only the active operation may apply its result to that newer chat revision.
 async function finishTurn(chatId: string, initial: Chat, output: Chat, op: Operation,
-  writes: TransactWriteItem[], profileVersion?: number) {
+  writes: TransactWriteItem[], profile?: Profile) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const result = await loadChat(chatId);
     if (!("chat" in result) || result.chat.active !== op.turn.operationId) throw new Error("Superseded turn");
     const current = result.chat;
     const success = op.events.at(-1)?.type === "done";
     const updated = structuredClone(success ? output : current);
+    updated.revision = current.revision + 1;
     if (success) {
       Object.assign(updated, {
         usage: current.usage, merges: current.merges, reviews: current.reviews, links: current.links,
-        revision: current.revision + 1,
       });
       delete updated.active;
-      markMerge(updated, initial, op.turn, Date.now() + providerTimeout + 2000, profileVersion);
+      markMerge(updated, initial, op.turn, Date.now() + providerTimeout + 2000, profile);
     }
     accountUsage(updated, op);
     const items = [...writes, ...putChat(chatId, updated, current.revision, chunks(current).length)];
@@ -340,7 +350,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
         ExpressionAttributeNames: { "#count": "count" }, ExpressionAttributeValues: { ":count": { N: String(sequence) } } } },
     ];
     if (update.type === "done" || update.type === "error") {
-      chat = await finishTurn(chatId, initial, chat, next, writes, profile?.version);
+      chat = await finishTurn(chatId, initial, chat, next, writes, profile);
     } else {
       await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
     }
@@ -404,6 +414,7 @@ export async function conversation(session: Session, chatId: string, operationId
     return { status: 400, data: { error: "invalid" } };
   }
   if (!await canStart(chatId, chat, turn, now)) return conflict;
+  if (!fitsTurn(chat, turn, profile)) return historyFull;
   const op = await startOperation(session, chatId, chat, turn, attempt, now);
   return runOperation(session, chatId, chat, op, profile, providerKey);
 }
@@ -423,6 +434,9 @@ async function saveLearning(session: Session, chatId: string, before: Chat, next
   if (!writes) throw new Error("Profile too large");
   next.revision++;
   writes.push(...putChat(chatId, next, before.revision, chunks(before).length));
+  // A combined profile and chat write can exceed the limit even when each
+  // record fits independently. Leave the validated batch available for retry.
+  if (bytes(writes) > transactionLimit - 64 * 1024) throw new Error("Learning transaction too large");
   await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
 }
 

@@ -220,6 +220,10 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         const response = await request(chatsPath + chatId + "/turns", turn, selected?.apiKey);
         if (!response.ok) {
           await clearPending(turn.operationId, true);
+          if (response.status === 413) {
+            setProgress("История чата достигла предельного размера. Создайте новый чат для этой вакансии.");
+            return;
+          }
           setFailed(true);
           setProgress("Сервер отклонил сообщение. Проверьте статус чата.");
           return;

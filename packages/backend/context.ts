@@ -19,11 +19,17 @@ export function summarize(messages: Message[], answers: Answer[] = [], letters: 
   if (cutoff <= 0) return messages;
   const requirements = new Map(answers.map(answer => [answer.index, answer.requirement]));
   const drafts = new Set(letters);
+  const questions = new Map<string, number>();
   const earlier = messages.slice(0, cutoff).map(({ role, text }, index) => {
     if (role === "applicant") return { answer: text };
     if (drafts.has(index)) return { draft: index };
     const requirement = requirements.get(index + 1);
-    if (requirement) return { requirement };
+    if (requirement) {
+      const repeated = questions.get(text);
+      if (repeated !== undefined) return { requirement, sameQuestionAs: repeated };
+      questions.set(text, index);
+      return { requirement, question: text };
+    }
     return { assistant: text };
   });
   return [

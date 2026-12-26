@@ -20,6 +20,7 @@ export interface Candidate {
 
 export interface Merge {
   profileVersion?: number;
+  factFingerprints?: string[];
   limits?: Limits;
   notice?: string;
   letter: string;

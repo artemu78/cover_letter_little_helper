@@ -14,7 +14,7 @@ export const damaging = (text: string) =>
   /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|не удалось|не смог|не знаю|не имеет опыта/i.test(text) ||
   /failed|fired|laid off|layoff|made redundant|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
 export const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
-const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
+export const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
 function applyDecision(chat: Chat, turn: Turn, version: number) {
   const { text } = turn;

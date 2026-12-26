@@ -3,6 +3,7 @@ import { createHash, createHmac } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import {
   DynamoDBClient, ScanCommand, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, UpdateItemCommand,
+  TransactionCanceledException,
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { launchExtension } from "./browser.ts";
@@ -59,7 +60,7 @@ function stream(url: string, content?: string) {
 
 // Keep the Lambda handler and graph real. Stand in for the two external services.
 function services(t: TestContext, response: (url: string) => Response | Promise<Response> = stream, withProfile = true, extraFacts: object[] = [],
-  beforeWrite?: (items: TransactWriteItemsCommand["input"]["TransactItems"]) => void) {
+  beforeWrite?: (items: TransactWriteItemsCommand["input"]["TransactItems"]) => void | Promise<void>) {
   type Item = Record<string, AttributeValue>;
   const records = new Map<string, Item>([
     ["local", { id: { S: deploymentId } }],
@@ -91,7 +92,17 @@ function services(t: TestContext, response: (url: string) => Response | Promise<
       return { Responses: command.input.TransactItems!.map(item => read(item.Get!.Key!)) };
     }
     assert.ok(command instanceof TransactWriteItemsCommand);
-    beforeWrite?.(command.input.TransactItems);
+    await beforeWrite?.(command.input.TransactItems);
+    for (const { Put } of command.input.TransactItems!) {
+      const expected = Put?.ExpressionAttributeValues?.[":revision"]?.N;
+      if (expected !== undefined && records.get(Put!.Item!.name.S!)?.revision.N !== expected) {
+        throw new TransactionCanceledException({ $metadata: {}, message: "Stale chat revision",
+          CancellationReasons: [{ Code: "None" }, { Code: "ConditionalCheckFailed" }] });
+      }
+    }
+    const bytes = command.input.TransactItems!.reduce((sum, item) =>
+      sum + Buffer.byteLength(JSON.stringify(item.Put?.Item ?? item)), 0);
+    assert.ok(bytes < 4 * 1024 * 1024, "DynamoDB transaction exceeds 4 MiB");
     for (const { Put, Update } of command.input.TransactItems!) {
       if (Put) {
         assert.ok(Buffer.byteLength(JSON.stringify(Put.Item)) < 400 * 1024, "DynamoDB item exceeds 400 KiB");
@@ -124,19 +135,24 @@ function services(t: TestContext, response: (url: string) => Response | Promise<
 
 test("At exactly 80% the chat warns before shortening completed turns and keeps original answers", async t => {
   const question = "Which project " + "x".repeat(900) + "?";
-  const calls = services(t, url => stream(url, JSON.stringify({ requirement: "SQL", question })));
+  const firstQuestion = "How many people did you mentor?";
+  const calls = services(t, url => stream(url, JSON.stringify({
+    requirement: "SQL", question: calls.length % 6 === 1 ? firstQuestion : question,
+  })));
   const create = letterApi({ provider: "openai", model: "example" });
   const run = async (limits?: object) => {
     const { send, request, chat, read } = await create("SQL");
     await send("Начать интервью");
     await send("I built a reporting system");
     await send("I wrote the queries");
+    await send("I designed the schema");
+    await send("I wrote the tests");
     const saved = await send("I reviewed the results", { limits });
     const input = (await calls.at(-1)!.json()).messages;
     assert.deepEqual((await read()).messages, saved.messages);
-    assert.equal(saved.messages.length, 8);
-    assert.equal(saved.messages[1].text, question);
-    assert.equal(saved.usage.input, 40);
+    assert.equal(saved.messages.length, 12);
+    assert.equal(saved.messages[1].text, firstQuestion);
+    assert.equal(saved.usage.input, 60);
     return { input, saved };
   };
   const { input } = await run();
@@ -150,6 +166,11 @@ test("At exactly 80% the chat warns before shortening completed turns and keeps 
     "Использовано 80% доступного контекста или больше. Для следующих запросов я кратко перескажу ранние сообщения. Полная история останется в чате.");
   assert.ok(JSON.stringify(at.input).length < JSON.stringify(input).length);
   assert.match(JSON.stringify(at.input), /I built a reporting system/);
+  assert.match(JSON.stringify(at.input), /How many people did you mentor/);
+  const { earlier } = JSON.parse(at.input[1].content);
+  assert.equal(earlier[1].question, firstQuestion);
+  assert.equal(earlier[2].answer, "I built a reporting system");
+  assert.equal(earlier[earlier[5].sameQuestionAs].question, question);
   assert.match(JSON.stringify(at.input), /Разработчик/);
   assert.match(JSON.stringify(at.input), /I reviewed the results/);
   assert.equal(at.input.at(-3).content, question);
@@ -217,6 +238,40 @@ test("CV analysis and interviews require consent and an approved profile respect
   const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт", selection };
   assert.equal((await post("/v1/chats/one/turns", turn)).statusCode, 403);
   assert.equal(calls.length, 0);
+});
+
+test("A large restored chat reserves room for the last reply and pauses before the next answer", async t => {
+  const letter = "研".repeat(3990);
+  const calls = services(t, url => stream(url, JSON.stringify({ letter })), true, [], items => {
+    // Load an existing history at the storage boundary without replaying hundreds of paid calls.
+    const head = items?.find(item => item.Put?.Item?.name.S?.startsWith("chat#"))?.Put?.Item;
+    if (!head || head.revision.N !== "0") return;
+    const chat = JSON.parse(head.data.S!);
+    chat.messages = Array.from({ length: 115 }, () => [
+      { role: "applicant", text: "研".repeat(2000) }, { role: "assistant", text: letter },
+    ]).flat();
+    chat.letter = { text: letter, operationId: "previous" };
+    const parts = JSON.stringify(chat).match(/.{1,90000}/gsu)!;
+    head.data.S = parts[0];
+    head.parts.N = String(parts.length);
+    for (let i = 1; i < parts.length; i++) {
+      items!.push({ Put: { TableName: "Deployment", Item: {
+        name: { S: "chat-part#" + head.name.S!.slice(5) + "#" + i }, data: { S: parts[i] }, expires: head.expires,
+      } } });
+    }
+  });
+  const { send, read, chat } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  const saved = await send("研".repeat(2000));
+  assert.equal(saved.events.at(-1).type, "done");
+  const rejected = await handler({ httpMethod: "POST", path: "/v1/" + chat + "/turns",
+    headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify({
+      action: "answer", operationId: "too-large", expectedRevision: saved.revision, text: "研".repeat(2000),
+      selection: { provider: "openai", model: "example" },
+    }) });
+  assert.equal(rejected.statusCode, 413);
+  assert.equal(JSON.parse(rejected.body).error, "historyFull");
+  assert.equal(calls.length, 1);
+  assert.deepEqual((await read()).messages, saved.messages);
 });
 
 test("Long multibyte revisions survive restoration and edits within DynamoDB item limits", async t => {
@@ -815,6 +870,52 @@ test("A private linked fact blocks indirect disclosure through a story and an ea
   assert.deepEqual(revision.letter, saved.letter);
 });
 
+test("A failed turn invalidates a stale learning write and keeps both usage totals", async t => {
+  const replies = [
+    { requirement: "SQL", question: "What did you build?" },
+    { done: true, resolved: "SQL" }, { letter: "I built SQL reports." },
+    { facts: [{ answer: 2, kind: "achievement", value: "I built SQL reports.", sensitive: false, negative: false }] },
+    { letter: "Unsupported 100%" },
+  ];
+  let releaseLearning!: () => void;
+  const learning = new Promise<void>(resolve => { releaseLearning = resolve; });
+  let releaseRevision!: () => void;
+  const revision = new Promise<void>(resolve => { releaseRevision = resolve; });
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let committing!: () => void;
+  const stale = new Promise<void>(resolve => { committing = resolve; });
+  const calls = services(t, async url => {
+    const reply = replies.shift();
+    if (reply && "facts" in reply) {
+      started();
+      await learning;
+    } else if (!replies.length) {
+      releaseLearning();
+      await stale;
+    }
+    return stream(url, JSON.stringify(reply));
+  }, true, [], async items => {
+    if (items?.some(item => item.Put?.Item?.name.S === "profile#" + deploymentId)) {
+      committing();
+      await revision;
+    }
+  });
+  const { send, read, request } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Начать интервью");
+  const pending = send("I built SQL reports.");
+  await ready;
+  const failed = await send("Make shorter");
+  releaseRevision();
+  await pending;
+  const saved = await read();
+  assert.equal(failed.events.at(-1).type, "error");
+  assert.equal(saved.active, failed.active);
+  assert.equal(saved.usage.input, 50);
+  assert.equal((await request("profile")).facts.at(-1).value, "I built SQL reports.");
+  assert.equal(calls.length, 5);
+});
+
 test("A failed extraction during a running revision preserves the revision and usage", async t => {
   const replies = [
     { requirement: "SQL", question: "What did you build?" },
@@ -915,28 +1016,33 @@ test("A profile write failure preserves the letter and retries the validated bat
   assert.equal((await request("profile")).version, 2);
 });
 
-test("A failed extraction retains the correction baseline across model changes", async t => {
-  const replies = [
-    { requirement: "Role", question: "Which role did you hold?" },
-    { done: true, resolved: "Role" }, { letter: "I am applying for the Engineer role." },
-    { facts: "invalid" },
-    { facts: [{ answer: 2, kind: "role", value: "Архитектор", existingId: "dev", change: "correction",
-      sensitive: false, negative: false }] },
-  ];
-  services(t, url => stream(url, JSON.stringify(replies.shift())));
-  const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("Role");
-  await send("Начать интервью");
-  const saved = await send("Уточняю, я Архитектор");
-  const profile = await request("profile");
-  profile.facts[0].value = "Тимлид";
-  await request("profile", profile, "PATCH");
-  const result = await request(chat + "/decisions", {
-    action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision,
-    selection: { provider: "openai", model: "larger" },
+for (const changedTarget of [true, false]) {
+  test("A failed extraction checks the corrected fact after " + (changedTarget ? "a conflicting edit" : "an unrelated edit"), async t => {
+    const replies = [
+      { requirement: "Role", question: "Which role did you hold?" },
+      { done: true, resolved: "Role" }, { letter: "I am applying for the Engineer role." },
+      { facts: "invalid" },
+      { facts: [{ answer: 2, kind: "role", value: "Архитектор", existingId: "dev", change: "correction",
+        sensitive: false, negative: false }] },
+    ];
+    services(t, url => stream(url, JSON.stringify(replies.shift())));
+    const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("Role");
+    await send("Начать интервью");
+    const saved = await send("Уточняю, я Архитектор");
+    const profile = await request("profile");
+    if (changedTarget) profile.facts[0].value = "Тимлид";
+    profile.facts[1].disclosure = "Private";
+    await request("profile", profile, "PATCH");
+    const result = await request(chat + "/decisions", {
+      action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision,
+      selection: { provider: "openai", model: "larger" },
+    });
+    const current = await request("profile");
+    assert.equal(current.facts[0].value, changedTarget ? "Тимлид" : "Архитектор");
+    assert.equal(current.facts[1].disclosure, "Private");
+    assert.equal(result.reviews?.[0]?.conflict, changedTarget ? true : undefined);
   });
-  assert.equal((await request("profile")).facts[0].value, "Тимлид");
-  assert.equal(result.reviews[0].conflict, true);
-});
+}
 
 test("A correction during drafting preserves other edits and asks before overwriting a changed role", async t => {
   const replies = [
@@ -1551,8 +1657,9 @@ test("a retry preserves activity while a new answer moves the chat to the top of
   await request(detail + "/turns", turn);
   const saved = await request(detail);
   assert.equal(saved.expires, first.expires + 2);
+  assert.equal(saved.revision, 2);
   clock.mock.mockImplementation(() => 1700000000003);
-  await request(detail + "/turns", { ...turn, action: "retry", retryOf: "first", operationId: "retry", expectedRevision: 1 });
+  await request(detail + "/turns", { ...turn, action: "retry", retryOf: "first", operationId: "retry", expectedRevision: saved.revision });
   const history = await request(path);
   assert.deepEqual(history, [{ ...first, expires: saved.expires }, second]);
   assert.equal(calls.length, 2);
@@ -1892,6 +1999,11 @@ test("Chrome refuses transfer, accepts manual models, and retries invalid keys a
   await page.getByText(/8192/).last().waitFor();
   await save();
   await page.getByText("Выбрана модель example").waitFor();
+  await page.reload();
+  await key.fill("rotated-key");
+  await model.fill(" example ");
+  await save();
+  await page.waitForFunction(() => (document.querySelector("#model") as HTMLInputElement)?.value === "example");
   await page.reload();
   await page.getByLabel("Сообщение").fill("x".repeat(2000));
   await click("Отправить");
