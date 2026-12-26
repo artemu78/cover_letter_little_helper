@@ -5,6 +5,7 @@ import {
   generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn, type Preferences,
 } from "@helper/contracts";
 import { decodeReply, disclosesFact, interview, negative } from "./interview.ts";
+import { completeChat } from "./context.ts";
 import { ProviderFailure, complete, providerTimeout } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
@@ -13,7 +14,7 @@ export const damaging = (text: string) =>
   /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|не удалось|не смог|не знаю|не имеет опыта/i.test(text) ||
   /failed|fired|laid off|layoff|made redundant|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
 export const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
-const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
+export const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
 function applyDecision(chat: Chat, turn: Turn, version: number) {
   const { text } = turn;
@@ -177,14 +178,19 @@ async function draft(chat: Chat, profile: Profile, data: Evidence, instructions:
   const context = {
     vacancy: chat.vacancy, language: chat.languages!.letter, interviewLanguage: chat.languages!.interview,
     instructions, choice: chat.choice, early: chat.early, profile: profile.facts,
+    profileStories: profile.stories,
+    clarifications: chat.answers?.filter(answer => answer.question).map(answer => ({
+      question: answer.question, answer: chat.messages[answer.index].text,
+    })).filter(item => data.usable(item.answer) && data.usable(item.question!)),
     permitted: data.permitted, stories: data.stories, answers: data.answers, confirmedOutcomes: data.confirmedOutcomes,
     askFirst: data.available.map(fact => fact.id),
     revision: chat.revisionRequest, previous: chat.letter && data.usable(chat.letter.text) ? chat.letter.text : undefined,
   };
-  const raw = await complete(turn.selection, key!, [{ role: "applicant", text: JSON.stringify(context) }],
-    prompt, async event => {
-      if (event.type === "usage") await emit(event);
-    });
+  // Recheck earlier versions against today's permissions. The current request and
+  // previous letter already have dedicated fields in the structured prompt.
+  const history = chat.letter ? chat.messages.slice(0, -2).map(message =>
+    data.usable(message.text) ? message : { ...message, text: "[Скрыто]" }) : [];
+  const raw = await completeChat(turn, key!, prompt, emit, chat, context, history);
   return decodeReply(raw, key!) as Reply;
 }
 
@@ -212,6 +218,8 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
   }
   if (!validText(letter, letterLimit) || !data.usable(letter) || /<[^<>]*>/.test(letter) ||
     !groundedClaims(letter, data, chat.vacancy!.title)) throw invalid;
+  chat.letterIndices ??= [];
+  chat.letterIndices.push(chat.messages.length);
   chat.letter = { text: letter.trim(), operationId };
   delete chat.revisionRequest;
   delete chat.early;
@@ -231,7 +239,8 @@ export async function respond(chat: Chat, turn: Turn, profile: Profile, preferen
   }
   if (chat.decision?.kind === "question" && turn.text.trim() !== generateNow) {
     chat.answers ??= [];
-    chat.answers.push({ index: chat.messages.length - 1, at: answeredAt, negative: negative(turn.text.trim()) });
+    chat.answers.push({ index: chat.messages.length - 1, at: answeredAt, negative: negative(turn.text.trim()),
+      question: chat.messages.at(-2)?.text });
   }
   applyDecision(chat, turn, version);
   delete chat.interview.current;

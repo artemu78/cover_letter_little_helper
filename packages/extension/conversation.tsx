@@ -16,7 +16,7 @@ const failures = {
 
 function completionMessage(event: Event) {
   if (event.type === "done") return "Ответ сохранён";
-  if (event.failure) return failures[event.failure];
+  if (event.failure) return event.notice ?? failures[event.failure];
   return "Не удалось подтвердить завершение запроса.";
 }
 
@@ -42,6 +42,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   const [edits, setEdits] = useState<Partial<LanguageChoices>>({});
   const [text, setText] = useState("");
   const [progress, setProgress] = useState("");
+  const [notice, setNotice] = useState<string>();
   const [busy, setBusy] = useState(true);
   const running = useRef(false);
   const [failed, setFailed] = useState(false);
@@ -170,6 +171,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       }
       setStatus(saved);
       setPartial("");
+      setNotice(saved.events.find(event => event.type === "progress" && event.notice)?.notice);
       const last = saved.events.at(-1)!;
       if (last.type === "done" || last.type === "error") {
         setProgress(completionMessage(last));
@@ -197,7 +199,10 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       if (unsupported) return;
       turn.languages = choices;
       const selected = await savedModel(id);
-      if (selected) turn.selection = { provider: selected.provider, model: selected.model };
+      if (selected) {
+        turn.selection = { provider: selected.provider, model: selected.model };
+        turn.limits = selected.limits;
+      }
       await verifyCapabilities();
       const pending = await navigator.locks.request(key, async () => {
         const previous = (await chrome.storage.session.get(key))[key] as Draft | undefined;
@@ -209,11 +214,16 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         return draft;
       });
       setPartial("");
+      setNotice(undefined);
       setProgress("Отправляем сообщение…");
       try {
         const response = await request(chatsPath + chatId + "/turns", turn, selected?.apiKey);
         if (!response.ok) {
           await clearPending(turn.operationId, true);
+          if (response.status === 413) {
+            setProgress("История чата достигла предельного размера. Создайте новый чат для этой вакансии.");
+            return;
+          }
           setFailed(true);
           setProgress("Сервер отклонил сообщение. Проверьте статус чата.");
           return;
@@ -231,6 +241,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
             if (event.chatId !== chatId || event.operationId !== turn.operationId || event.sequence !== sequence++) {
               throw new Error("Нарушена последовательность событий.");
             }
+            if (event.type === "progress" && event.notice) setNotice(event.notice);
             if (event.type === "progress") setProgress("Готовим ответ…");
             if (event.type === "delta") setPartial(value => value + event.text);
             if (event.type === "usage") setProgress("Сохраняем ответ…");
@@ -284,13 +295,13 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     try {
       await verifyCapabilities();
       const selected = batch?.selection && !batch.candidates ? await savedModel(id) : undefined;
-      if (batch?.selection && !batch.candidates &&
-          (selected?.provider !== batch.selection.provider || selected.model !== batch.selection.model)) {
-        setProgress("Выберите исходную модель для повторного анализа ответов.");
+      if (batch?.selection && !batch.candidates && !selected) {
+        setProgress("Выберите модель для повторного анализа ответов.");
         return;
       }
       const result = await request(chatsPath + chatId + "/decisions", {
-        action, id: candidate, expectedRevision: status.revision, selection: selected && batch?.selection,
+        action, id: candidate, expectedRevision: status.revision,
+        selection: selected && { provider: selected.provider, model: selected.model }, limits: selected?.limits,
       }, selected?.apiKey);
       if (!result.ok) throw new Error("Profile update failed");
       const saved = await result.json() as Chat;
@@ -312,6 +323,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     return <>
       {status.merges?.map(batch => <div key={batch.letter}>
         <p>Письмо сохранено. Обновление профиля ожидает завершения.</p>
+        {batch.notice && <p role="alert">{batch.notice}</p>}
         <button type="button" disabled={busy} onClick={() => void decide("retry", batch.letter, batch)}>
           Повторить обновление профиля
         </button>
@@ -385,6 +397,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     {unsupported && <p>Выберите русский, английский, язык вакансии или подключите модель.</p>}
     {status?.messages.map((message, index) => <p key={index} className={message.role}>{message.text}</p>)}
     {partial && <p className="assistant">{partial}</p>}
+    {notice && <p role="alert">{notice}</p>}
     <output>{progress}</output>
     {status?.usage ? <small>Токены · вход {status.usage.input ?? "—"} · выход {status.usage.output ?? "—"} · из кэша {status.usage.cached ?? "—"}
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :

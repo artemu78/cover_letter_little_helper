@@ -1,18 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { kinds, validText, type Answer, type Candidate, type Chat, type Fact, type Merge, type Profile, type Usage } from "@helper/contracts";
 import { decodeReply, normalize, sameRequirement } from "./interview.ts";
-import { damaging, isAchievement, sensitive } from "./letter.ts";
+import { damaging, fingerprint, isAchievement, sensitive } from "./letter.ts";
 import { complete, ProviderFailure } from "./providers.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export function markMerge(chat: Chat, previous: Chat, selection: Merge["selection"], lease: number) {
+export function markMerge(chat: Chat, previous: Chat, turn: Pick<Merge, "selection" | "limits">, lease: number, profile?: Profile) {
   if (!chat.letter || chat.letter.operationId === previous.letter?.operationId || !chat.answers) return;
   const fresh = chat.answers.filter(answer => answer.index > (chat.mergedThrough ?? -1));
   if (!fresh.length) return;
   chat.merges ??= [];
   chat.mergedThrough = fresh.at(-1)!.index;
-  chat.merges.push({ letter: chat.letter.operationId, from: fresh[0].index, through: fresh.at(-1)!.index, selection, lease });
+  chat.merges.push({ letter: chat.letter.operationId, from: fresh[0].index, through: fresh.at(-1)!.index,
+    selection: turn.selection, limits: turn.limits, lease, profileVersion: profile?.version,
+    factFingerprints: profile?.facts.map(fingerprint) });
 }
 
 function simulate(text: string, answer: Answer): Fact["kind"] | undefined {
@@ -48,7 +50,7 @@ async function proposals(batch: Merge, answers: Source[], profile: Profile, usag
   if (!key || input.includes(key)) throw new ProviderFailure("incomplete");
   const result = await complete(batch.selection, key, [{ role: "applicant", text: input }], prompt, async event => {
     if (event.type === "usage") usage(event.usage);
-  });
+  }, { limits: batch.limits });
   const data = decodeReply(result, key) as { facts: Proposal[] };
   if (!Array.isArray(data.facts) || data.facts.length > 40 || JSON.stringify(data).includes(key) ||
       data.facts.some(item => typeof item?.negative !== "boolean" || typeof item.sensitive !== "boolean")) {
@@ -92,7 +94,9 @@ export async function extract(chat: Chat, batch: Merge, profile: Profile, usage:
       candidates.push(candidate(source, { answer: source.index, kind: "skill", value: source.text }, profile));
     }
   }
+  const changed = batch.profileVersion !== undefined && batch.profileVersion !== profile.version;
   for (const item of candidates) {
+    if (item.target && changed && !batch.factFingerprints?.includes(fingerprint(item.target))) item.conflict = true;
     if (item.target && candidates.some(other => other.target?.id === item.target?.id && !sameFact(item.fact, other.fact))) {
       item.conflict = true;
     }

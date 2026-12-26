@@ -72,7 +72,14 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
         setConsent(true);
         return;
       }
-      const saved = { ...selection, apiKey };
+      const sameModel = active?.provider === selection.provider && active.model === selection.model;
+      let limits = sameModel ? active.limits : undefined;
+      const entry = models.find(item => item.id === selection.model);
+      if (entry) {
+        const { contextWindow, inputLimit, outputLimit } = entry;
+        limits = { contextWindow, inputLimit, outputLimit };
+      }
+      const saved = { ...selection, apiKey, limits };
       await saveModel(id, saved);
       setActive(saved);
       onSelection(saved);

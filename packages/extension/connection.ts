@@ -1,7 +1,7 @@
 import {
   applicantPath, endpoint, healthPath, isCredential, isDeploymentId, isLocalHealth,
-  isPreferences, pairPath, type Preferences, type Selection, type Model, type Provider, providerPath,
-  isProviderKey, isSelection, profilePath, previewPath, approvePath,
+  isPreferences, pairPath, type Preferences, type Selection, type Limits, type Model, type Provider, providerPath,
+  isProviderKey, isLimits, isSelection, profilePath, previewPath, approvePath,
 } from "@helper/contracts";
 
 const storage = chrome.storage.local;
@@ -91,6 +91,7 @@ export interface Draft {
 }
 
 export interface DeviceModel extends Selection {
+  limits?: Limits;
   apiKey: string;
 }
 
@@ -99,7 +100,8 @@ export const modelKey = (id: string) => key(id) + "/model";
 export async function savedModel(id: string): Promise<DeviceModel | undefined> {
   const saved = (await storage.get(modelKey(id)))[modelKey(id)] as DeviceModel | undefined;
   if (saved === undefined) return;
-  if (!isSelection({ provider: saved?.provider, model: saved?.model }) || !isProviderKey(saved.apiKey)) {
+  if (!isSelection({ provider: saved?.provider, model: saved?.model }) || !isProviderKey(saved.apiKey) ||
+      (saved.limits !== undefined && !isLimits(saved.limits))) {
     throw new ConnectionError("Проверьте настройки модели.");
   }
   return saved;
