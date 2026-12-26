@@ -113,6 +113,12 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
     }
   }
   const reply = await finished;
+  // The finish listener covers failures sent as HTTP errors. After progress
+  // or a disconnect, only the upstream result can identify the failure.
+  if (!reply?.ok && (sent || response.destroyed)) {
+    if (reply) console.error({ operation: "turn", status: reply.status });
+    else console.error({ operation: "turn", failure: "transport" });
+  }
   if (response.destroyed) return;
   if (reply?.status === 202) {
     send(await reply.json() as Event[]);
@@ -120,7 +126,10 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
     while (!response.destroyed && Date.now() < deadline) {
       await delay(500);
       const poll = await pollStatus();
-      if (!poll.ok) break;
+      if (!poll.ok) {
+        console.error({ operation: "operation", status: poll.status });
+        break;
+      }
       const status = await poll.json() as Status;
       send(status.events);
       if (["done", "error"].includes(status.events.at(-1)!.type)) break;

@@ -48,7 +48,18 @@ test("the packaged panel reports only fixed error events and stops before sendin
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   await page.goto(panelUrl);
+  await browser.addCookies([{ name: "probe", value: marker, domain: new URL(host).hostname, path: "/",
+    secure: true, sameSite: "None" }]);
+  // Prove the observer can actually see a cookie on the same intercepted endpoint.
+  await page.evaluate(url => fetch(url, { method: "POST", credentials: "include" }), host + "/api/123/envelope/");
+  const control = reports.shift()!;
+  assert.equal((await control.allHeaders()).cookie, "probe=" + marker);
   const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  async function clickAndWaitForReport(name: string) {
+    const report = page.waitForResponse(response => response.url().startsWith(host));
+    await click(name);
+    await report;
+  }
   await page.getByLabel("Идентификатор развёртывания").fill(id);
   await click("Проверить подключение");
   await page.getByLabel("Код сопряжения").fill(code);
@@ -71,14 +82,12 @@ test("the packaged panel reports only fixed error events and stops before sendin
   assert.equal(await page.getByRole("button", { name: "Начать интервью" }).count(), 0);
   await hostile.goto(vacancy);
   assert.equal(await hostile.locator("body").getAttribute("data-access"), "false");
-  const failed = page.waitForResponse(response => response.url().startsWith(host));
-  await click("Начать интервью");
-  await failed;
+  await clickAndWaitForReport("Начать интервью");
   assert.equal(await hostile.locator("body").getAttribute("data-access"), "false");
   assert.ok(!(await hostile.content()).includes(token));
   await page.bringToFront();
   await instructions.fill(marker + "Edit");
-  await click("Сохранить");
+  await clickAndWaitForReport("Сохранить");
   await page.getByText(/Сервер недоступен/).waitFor();
   assert.ok(!paths.includes("/" + marker));
   await page.reload();
@@ -87,11 +96,11 @@ test("the packaged panel reports only fixed error events and stops before sendin
   await page.getByLabel("Описание вакансии").waitFor();
   mismatch = true;
   const beforeCatalog = paths.length;
-  await click("Загрузить модели");
+  await clickAndWaitForReport("Загрузить модели");
   await page.getByText(/Идентификатор сервера не совпадает/).waitFor();
   assert.deepEqual(paths.slice(beforeCatalog), ["/health"]);
   const before = paths.length;
-  await click("Проверить подключение");
+  await clickAndWaitForReport("Проверить подключение");
   await page.getByText(/Идентификатор сервера не совпадает/).last().waitFor();
   assert.deepEqual(paths.slice(before), ["/health"]);
   const reported = page.waitForResponse(response => response.url().startsWith(host));
@@ -100,10 +109,10 @@ test("the packaged panel reports only fixed error events and stops before sendin
   }, marker);
   await reported;
   assert.equal(reports.length, 5);
-  const messages = reports.map(request => {
+  const messages = await Promise.all(reports.map(async request => {
     assert.equal(new URL(request.url()).pathname, "/api/123/envelope/");
     assert.equal(request.method(), "POST");
-    const headers = request.headers();
+    const headers = await request.allHeaders();
     assert.equal(headers.authorization, undefined);
     assert.equal(headers.cookie, undefined);
     assert.equal(headers.referer, undefined);
@@ -114,7 +123,7 @@ test("the packaged panel reports only fixed error events and stops before sendin
     assert.match(envelope.event_id, /^[0-9a-f]{32}$/);
     assert.deepEqual(event, { event_id: envelope.event_id, level: "error", message: event.message, platform: "javascript" });
     return event.message;
-  });
+  }));
   assert.deepEqual(messages.sort(), ["panel.deployment", "panel.deployment", "panel.http", "panel.network", "panel.unhandled"]);
 });
 
@@ -138,7 +147,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
     const request = route.request();
     const path = new URL(request.url()).pathname;
     paths.push(path);
-    const headers = request.headers();
+    const headers = await request.allHeaders();
     assert.equal(headers.cookie, undefined);
     if (path === "/health") {
       assert.equal(headers.authorization, undefined);

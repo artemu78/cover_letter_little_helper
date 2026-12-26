@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 import { buildExtension } from "../scripts/extension.ts";
 
 export async function launchExtension(t: TestContext, profile = "", args: string[] = [], granted: string[] = [], sentryDsn?: string) {
-  let extension = resolve("dist/extension");
+  let extension = resolve(process.env.npm_lifecycle_event === "test" ? "dist/test-extension" : "dist/extension");
   let copy: string | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
   t.after(async () => {

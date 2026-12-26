@@ -30,7 +30,9 @@ Use the approximate time, operation and HTTP status to find a failed request. A 
 
 The extension sends one error event with a random event ID, platform, severity and a fixed message such as `panel.deployment` or `worker.unhandled`. It uses the public project key for transport authentication. It sends no exception text, stack, breadcrumbs, page URL, request headers, credentials, applicant content, prompts, transcripts or raw bodies. It collects no sessions, replay, traces or product analytics. Sentry receives the network connection, so review the project's IP handling and retention before enabling it. Disclose the configured reporting destination to users before distributing the build.
 
-For support, share only the fixed operation, status or failure code and approximate time. Keep pairing codes, deployment identifiers, provider keys, URLs, screenshots, browser network exports and raw logs private. Use `npm test` to check the simulated sinks with synthetic data. The test build disables production reporting and the panel test intercepts the synthetic project's requests locally.
+For support, share only the fixed operation, status or failure code and approximate time. Keep pairing codes, deployment identifiers, provider keys, URLs, screenshots, browser network exports and raw logs private. Use `npm test` to check the simulated sinks with synthetic data. Tests, including those run during AWS deployment, build a separate extension in `dist/test-extension` with reporting disabled. The panel test intercepts the synthetic project's requests locally.
+
+Load `dist/extension` in Chrome. For AWS, run `npm run build` with `SENTRY_DSN` set before loading the extension. For local emulation, set `SENTRY_DSN` when running `npm run local` because it rebuilds the extension.
 
 ## Public endpoint costs
 

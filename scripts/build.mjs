@@ -27,5 +27,8 @@ await build({
   target: "node22",
 });
 
-const dsn = process.argv.includes("--no-sentry") ? undefined : process.env.SENTRY_DSN;
-await buildExtension("dist/extension", dsn);
+if (process.argv.includes("--test")) {
+  await buildExtension("dist/test-extension");
+} else {
+  await buildExtension("dist/extension", process.env.SENTRY_DSN);
+}
