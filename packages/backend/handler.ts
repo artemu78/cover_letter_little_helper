@@ -1,8 +1,9 @@
-import { db, deploymentId } from "./database.ts";
-import { authorize, redeem } from "./devices.ts";
+import { db, deploymentState } from "./database.ts";
+import { deleted, erase } from "./retention.ts";
+import { authorize, redeem, writeChecks } from "./devices.ts";
 import { conversation, decide, editLetter, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
-import { decisionRoute, letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { decisionRoute, letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isDeploymentId, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
 import { consentKey, hasConsent } from "./consent.ts";
 import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
@@ -26,7 +27,7 @@ async function updatePreferences(session: NonNullable<Awaited<ReturnType<typeof 
   // Rotation or revocation between the read and commit must invalidate the entire write.
   await db.send(new TransactWriteItemsCommand({
     TransactItems: [
-      { ConditionCheck: session.access },
+      ...writeChecks(session),
       { Update: {
         ...session.applicant,
         ConditionExpression: version === 0 ? "attribute_not_exists(revision)" : "revision = :version",
@@ -93,7 +94,7 @@ async function dispatch(event: Request, id: string, authorization: string | unde
         return reply(400, { error: "invalid" });
       }
       await db.send(new TransactWriteItemsCommand({ TransactItems: [
-        { ConditionCheck: session.access },
+        ...writeChecks(session),
         { Put: { TableName: session.access.TableName, Item: {
           ...consentKey(session, provider), approved: { BOOL: true },
         } } },
@@ -117,19 +118,44 @@ async function dispatch(event: Request, id: string, authorization: string | unde
     const result = await conversation(session, route[1], route[3], body, attempt, event.headers["x-provider-key"]);
     return reply(result.status, result.data);
   }
+  if (event.httpMethod === "DELETE") {
+    if (!body || typeof body !== "object" || Object.keys(body).length !== 2 ||
+        !("confirm" in body) || body.confirm !== true || !("deploymentId" in body) || body.deploymentId !== id) {
+      return reply(400, { error: "confirmationRequired" });
+    }
+    await erase(session);
+    return reply(200, { deleted: true, deploymentId: id });
+  }
   if (event.httpMethod === "GET") return reply(200, session.preferences);
   if (event.httpMethod === "PATCH") return updatePreferences(session, body);
   return reply(404, { error: "unknown" });
 }
 
+async function healthResponse(id: string, target: string) {
+  const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
+  if (target !== id && isDeploymentId(target) && await deleted(target)) {
+    return reply(200, { ...health, deploymentId: target, deleted: true });
+  }
+  return reply(200, health);
+}
+
+function failure(error: unknown) {
+  if (error instanceof TransactionCanceledException) {
+    const reasons = error.CancellationReasons;
+    if (reasons?.[0]?.Code === "ConditionalCheckFailed" || reasons?.[1]?.Code === "ConditionalCheckFailed") return unauthorized();
+    if (reasons?.some(reason => reason.Code === "ConditionalCheckFailed")) return conflict();
+  }
+  return reply(503, { error: "unavailable" });
+}
+
 export async function handler(event: Request) {
   try {
-    const id = await deploymentId();
-    if (event.httpMethod === "GET" && event.path === "/health") {
-      const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
-      return reply(200, health);
-    }
+    const { id, purging } = await deploymentState();
+    if (purging) return reply(503, { error: "unavailable" });
     const input = Object.fromEntries(Object.entries(event.headers).map(([key, value]) => [key.toLowerCase(), value]));
+    if (event.httpMethod === "GET" && event.path === "/health") {
+      return await healthResponse(id, input["x-deployment-id"]);
+    }
     if (input["x-deployment-id"] !== id) return unauthorized();
     let body: unknown;
     try {
@@ -139,11 +165,6 @@ export async function handler(event: Request) {
     }
     return await dispatch({ ...event, headers: input }, id, input.authorization, body);
   } catch (error) {
-    if (error instanceof TransactionCanceledException) {
-      const reasons = error.CancellationReasons;
-      if (reasons?.[0]?.Code === "ConditionalCheckFailed") return unauthorized();
-      if (reasons?.some(reason => reason.Code === "ConditionalCheckFailed")) return conflict();
-    }
-    return reply(503, { error: "unavailable" });
+    return failure(error);
   }
 }

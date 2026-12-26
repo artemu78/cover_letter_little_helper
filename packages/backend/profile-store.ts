@@ -3,7 +3,7 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import { emptyProfile, type Profile } from "@helper/contracts";
 import { chunks, db, TableName } from "./database.ts";
-import type { authorize } from "./devices.ts";
+import { writeChecks, type authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
 const key = (session: Session, part = 0) => ({
@@ -30,7 +30,7 @@ export function profileWrites(session: Session, before: Profile, profile: Profil
   const data = chunks(profile);
   if (data.length > 10) return false;
   const items: TransactWriteItem[] = [
-    { ConditionCheck: session.access },
+    ...writeChecks(session),
     { Put: {
       TableName, Item: {
         ...key(session), version: { N: String(profile.version) }, parts: { N: String(data.length) }, data: { S: data[0] },

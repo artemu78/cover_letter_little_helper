@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { chatCollection, isVacancy, type ChatSummary, type Vacancy } from "@helper/contracts";
-import { profileRequest } from "./connection.ts";
+import { confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
 import { capture, captureKey, identify } from "./vacancy.ts";
 import { Conversation } from "./conversation.tsx";
 
@@ -48,6 +48,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   const identity = identify(tab.url);
   const [history, setHistory] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<ChatSummary>();
+  const selection = useRef(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [pasting, setPasting] = useState(!identity);
@@ -58,25 +59,60 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   const panelTab = tab.url?.startsWith(chrome.runtime.getURL(""));
   const pasted = "pasted/" + tab.id + "/" + id;
 
+  async function prune(live: ChatSummary[], session: Record<string, unknown>, previousLast: unknown) {
+    const active = new Set(live.map(item => item.id));
+    const prefix = deploymentKey(id) + "/conversation/";
+    const candidates = new Map<string, string>();
+    for (const name of Object.keys(session)) {
+      if (name.startsWith(prefix)) candidates.set(name, name.slice(prefix.length).split("/")[1]);
+      if (!name.startsWith("pasted/") || !name.endsWith("/" + id)) continue;
+      const previous = session[name] as { id: string } | undefined;
+      if (previous?.id) candidates.set(name, previous.id);
+    }
+    if (typeof previousLast === "string") candidates.set(last, previousLast);
+    const expired = new Set<string>();
+    for (const chatId of new Set(candidates.values())) {
+      if (!active.has(chatId) && await confirmedExpired(id, token, chatId)) expired.add(chatId);
+    }
+    if (!expired.size) return;
+    await withDevice(id, async () => {
+      const keys = [...candidates.keys()].filter(name => name !== last && expired.has(candidates.get(name)!));
+      const current = await chrome.storage.session.get(keys);
+      const unchanged = keys.filter(name => JSON.stringify(current[name]) === JSON.stringify(session[name]));
+      await chrome.storage.session.remove(unchanged);
+      if (typeof previousLast === "string" && expired.has(previousLast) &&
+          (await chrome.storage.local.get(last))[last] === previousLast) await chrome.storage.local.remove(last);
+    });
+  }
+
   useEffect(() => {
     if (!history.length) return;
     const earliest = Math.min(...history.map(item => item.expires));
     const timer = setTimeout(() => {
       const now = Date.now();
-      setHistory(items => items.filter(item => item.expires > now));
+      const remaining = history.filter(item => item.expires > now);
+      setHistory(remaining);
       if (chat && chat.expires <= now) select();
+      const generation = selection.current;
+      // Another device may have moved the deadline. Only prune after a
+      // successful read of the authoritative list.
+      void load().then(list => {
+        const renewed = list.find(item => item.id === chat?.id);
+        if (renewed && chat && chat.expires <= now && generation === selection.current) select(renewed);
+      }).catch(() => {});
     }, Math.max(0, earliest - Date.now()));
     return () => clearTimeout(timer);
   }, [history, chat]);
 
   function select(next?: ChatSummary) {
+    selection.current++;
     setChat(next);
     setPasting(!next && !identity);
     setError("");
-    if (next && panelTab) void chrome.storage.local.set({ [last]: next.id });
+    if (next && panelTab) void withDevice(id, () => chrome.storage.local.set({ [last]: next.id }));
     if (next && next.site && !panelTab) void chrome.storage.session.remove(pasted);
     if (next && !next.site && !panelTab) {
-      void chrome.storage.session.set({ [pasted]: { url: tab.url, id: next.id } });
+      void withDevice(id, () => chrome.storage.session.set({ [pasted]: { url: tab.url, id: next.id } }));
     }
   }
 
@@ -89,7 +125,9 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   }
 
   async function load() {
+    const [session, local] = await Promise.all([chrome.storage.session.get(null), chrome.storage.local.get(last)]);
     const list = await profileRequest<ChatSummary[]>(id, token, chatCollection);
+    await prune(list, session, local[last]);
     setHistory(list);
     return list;
   }

@@ -1,4 +1,5 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
@@ -18,6 +19,7 @@ const routes = new Map([
   ["POST " + pairPath, pairPath],
   ["GET " + applicantPath, applicantPath],
   ["PATCH " + applicantPath, applicantPath],
+  ["DELETE " + applicantPath, applicantPath],
   ["GET " + profilePath, profilePath],
   ["PATCH " + profilePath, profilePath],
   ["GET " + exportPath, exportPath],
@@ -149,7 +151,7 @@ const server = createServer({
   }
   try {
     if (path !== healthPath) return await forward(request, response, path);
-    const health = await readSamHealth();
+    const health = await readSamHealth(request.headers["x-deployment-id"]?.toString());
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));
   } catch {
@@ -158,13 +160,22 @@ const server = createServer({
   }
 });
 
-async function readSamHealth() {
+async function readSamHealth(target?: string) {
   const response = await fetch(samAddress.origin + healthPath, {
+    headers: target ? { "X-Deployment-Id": target } : {},
     redirect: "error", signal: AbortSignal.timeout(12000),
   });
   const body: unknown = await response.json();
   if (!response.ok || !isLocalHealth(body)) throw new Error("Invalid health response");
   return body;
+}
+
+// Run maintenance on the private network without exposing an HTTP route.
+async function maintain() {
+  await promisify(execFile)("docker", [
+    "run", "--rm", "--network", "cover-letter-local", "-e", "DYNAMODB_ENDPOINT=http://dynamodb:8000",
+    "-v", process.cwd() + "/dist/owner:/app:ro", "node:22-slim", "node", "/app/owner.mjs", "maintain",
+  ], { env, timeout: 25000 });
 }
 
 const env = {
@@ -212,13 +223,25 @@ const stop = () => {
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
+let timer: ReturnType<typeof setTimeout> | undefined;
+async function periodicMaintenance() {
+  try {
+    await maintain();
+  } catch {
+    console.error("Очистка не завершена. Повторим через минуту.");
+  }
+  if (!stopping) timer = setTimeout(periodicMaintenance, 60000);
+}
+
 try {
   for (let attempt = 0; attempt <= 30; attempt++) {
     if (stopping) break;
     if (sam.exitCode !== null || sam.signalCode) throw new Error("SAM stopped");
     try {
+      await maintain();
       const health = await readSamHealth();
       ready = true;
+      timer = setTimeout(periodicMaintenance, 60000);
       console.log(endpoint, "Идентификатор развёртывания", health.deploymentId);
       break;
     } catch (error) {
@@ -229,6 +252,7 @@ try {
   await stopped;
   if (!stopping) throw new Error("SAM stopped unexpectedly");
 } finally {
+  clearTimeout(timer);
   server.close();
   stop();
   try {

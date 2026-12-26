@@ -1,9 +1,11 @@
 import { endpoint } from "@helper/contracts";
 import { deploymentId } from "./database.ts";
 import { manageDevice } from "./devices.ts";
+import { maintain } from "./retention.ts";
 
 async function main() {
   const [action, argument, ...extra] = process.argv.slice(2);
+  if (action === "maintain" && argument === undefined) return maintain();
   if (!argument?.trim() || argument.length > 80 || extra.length) {
     throw new Error("Invalid command");
   }

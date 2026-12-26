@@ -23,6 +23,7 @@ export function isCredential(value: unknown): value is string {
 }
 
 export interface Health {
+  deleted?: true;
   version: 1;
   mode: "local";
   deploymentId: string;
@@ -36,7 +37,7 @@ export function isDeploymentId(value: unknown): value is string {
 export function isLocalHealth(value: unknown): value is Health {
   if (!value || typeof value !== "object") return false;
   const health = value as Partial<Health>;
-  return health.version === 1 && health.mode === "local" &&
+  return (health.deleted === undefined || health.deleted === true) && health.version === 1 && health.mode === "local" &&
     isDeploymentId(health.deploymentId) && Array.isArray(health.capabilities) &&
     health.capabilities[0] === "health" &&
     (health.capabilities.length === 1 || (health.capabilities[1] === "interview" &&

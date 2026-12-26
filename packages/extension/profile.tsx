@@ -3,8 +3,9 @@ import {
   profilePath, previewPath, approvePath, exportPath, providers, levels, changedLinks, factLabels,
   type Fact, type Profile, type Preview, type Story, type Proposal,
 } from "@helper/contracts";
-import { ConnectionError, profileRequest, providerRequest, savedModel, type DeviceModel } from "./connection.ts";
-import { extract, storeOriginal } from "./cv.ts";
+import { ConnectionError, profileRequest, providerRequest, savedModel, withDevice, type DeviceModel } from "./connection.ts";
+import { extract } from "./cv.ts";
+import { storeOriginal } from "./cv-store.ts";
 
 const changes = { addition: "Добавление", change: "Изменение", contradiction: "Противоречие" };
 
@@ -160,7 +161,7 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
       setStatus("Профиль сохранён");
       return;
     }
-    await navigator.locks.request("cv/" + id, async () => {
+    await withDevice(id, () => navigator.locks.request("cv/" + id, async () => {
       await storeOriginal(id, { file: cv.file, cvId: draft.cvId, version: draft.version });
       const saved = await profileRequest<Profile>(id, token, approvePath, { ...draft, approved: true });
       load(saved);
@@ -170,7 +171,7 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
       } catch {
         setStatus("Профиль сохранён. Не удалось сохранить оригинал CV на устройстве.");
       }
-    });
+    }));
   }
 
   async function download() {
