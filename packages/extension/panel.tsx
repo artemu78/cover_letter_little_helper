@@ -55,6 +55,12 @@ function Panel() {
     }
   }
 
+  function connected(result: Draft | null | undefined, saved: boolean) {
+    setDraft(result ?? undefined);
+    if (result === null) setStatus("Доступ отклонён. Подключите устройство заново.");
+    else setStatus(saved ? "Сохранено" : "Подключено");
+  }
+
   async function connect(target: string, action: "check" | "pair" | "save") {
     const attempt = ++connection.current;
     setChecking(true);
@@ -74,9 +80,7 @@ function Panel() {
       }
       const result = await preferences(target, action === "save" ? draft : undefined);
       if (connection.current !== attempt) return;
-      setDraft(result ?? undefined);
-      if (result === null) setStatus("Доступ отклонён. Подключите устройство заново.");
-      else setStatus(action === "save" ? "Сохранено" : "Подключено");
+      connected(result, action === "save");
     } catch (error) {
       if (connection.current !== attempt) return;
       if (error instanceof DeletedDeployment) return await confirmLocalDeletion(target);
