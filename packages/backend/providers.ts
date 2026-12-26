@@ -1,4 +1,4 @@
-import { isSelection, type Event, type Model, type Provider, type Selection, type Usage, type Message } from "@helper/contracts";
+import { isSelection, type Limits, type Event, type Model, type Provider, type Selection, type Usage, type Message } from "@helper/contracts";
 
 const base = {
   openrouter: "https://openrouter.ai/api/v1",
@@ -11,9 +11,11 @@ const base = {
 
 export class ProviderFailure extends Error {
   readonly failure: NonNullable<Event["failure"]>;
-  constructor(failure: NonNullable<Event["failure"]>) {
+  readonly notice?: string;
+  constructor(failure: NonNullable<Event["failure"]>, notice?: string) {
     super(failure);
     this.failure = failure;
+    this.notice = notice;
   }
 }
 
@@ -71,10 +73,8 @@ export async function catalog(provider: Provider, key: string): Promise<Model[]>
 
 type Emit = (event: Omit<Event, "chatId" | "operationId" | "sequence">) => Promise<void>;
 
-function generation(selection: Selection, messages: Message[], instructions: string, prompt?: string) {
+function generation(selection: Selection, messages: Message[], system: string, budget: number) {
   const { provider, model } = selection;
-  const system = prompt ?? instructions;
-  const budget = prompt ? 8192 : 1024;
   const history = messages.map(({ role, text }) => ({
     role: role === "applicant" ? "user" : "assistant", content: text,
   }));
@@ -213,9 +213,58 @@ function completed(provider: Provider, ended: boolean, finish?: string) {
   return ended && ["stop", "STOP", "end_turn", "stop_sequence"].includes(finish ?? "");
 }
 
-export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit, prompt?: string) {
-  const { path, body } = generation(selection, messages, instructions, prompt);
-  const response = await request(selection.provider, key, path, body);
+interface Context {
+  limits?: Limits;
+  compact?: () => Message[];
+}
+
+const overhead = 256;
+const estimate = (system: string, messages: Message[]) =>
+  Buffer.byteLength(system) + messages.reduce((total, message) => total + Buffer.byteLength(message.text) + 16, 0);
+
+function contextError(limits: Limits, budget: number, input: number) {
+  const { contextWindow, inputLimit } = limits;
+  const window = contextWindow ? "Контекст модели " + contextWindow + " токенов." : "Лимит контекста неизвестен.";
+  const cap = inputLimit ? " Лимит входа " + inputLimit + " токенов." : "";
+  const output = limits.outputLimit ? " Лимит ответа " + limits.outputLimit + " токенов." : "";
+  const notice = window + cap + output + " Резерв на ответ " + budget + " токенов. По оценке нужно " +
+    (input + overhead + budget) + " токенов с учётом ответа и служебных данных. Выберите модель с большим контекстом.";
+  return new ProviderFailure("context", notice);
+}
+
+async function prepare(system: string, messages: Message[], context: Context, emit: Emit) {
+  const { limits = {}, compact } = context;
+  const budget = Math.min(1024, limits.outputLimit ?? Infinity);
+  const usable = Math.min((limits.contextWindow ?? Infinity) - budget, limits.inputLimit ?? Infinity) - overhead;
+  let input = estimate(system, messages);
+  if (input >= usable * 0.8 && compact) {
+    await emit({ type: "progress", notice: "Использовано 80% доступного контекста или больше. Для следующих запросов я кратко перескажу ранние сообщения. Полная история останется в чате." });
+    const shorter = compact();
+    const reduced = estimate(system, shorter);
+    if (reduced < input) {
+      messages = shorter;
+      input = reduced;
+    }
+  }
+  if (input > usable) throw contextError(limits, budget, input);
+  return { messages, budget, input };
+}
+
+export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit,
+  prompt?: string, context: Context = {}) {
+  const system = prompt ?? instructions;
+  const prepared = prompt ? { messages, budget: 8192, input: 0 } : await prepare(system, messages, context, emit);
+  const { path, body } = generation(selection, prepared.messages, system, prepared.budget);
+  let response;
+  try {
+    response = await request(selection.provider, key, path, body);
+  } catch (error) {
+    await emit({ type: "usage", usage: {} });
+    if (error instanceof ProviderFailure && error.failure === "context" && !prompt) {
+      throw contextError(context.limits ?? {}, prepared.budget, prepared.input);
+    }
+    throw error;
+  }
   let text = "";
   let finish: string | undefined;
   let ended = false;

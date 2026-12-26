@@ -5,6 +5,7 @@ import {
   generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn, type Preferences,
 } from "@helper/contracts";
 import { decodeReply, disclosesFact, interview, negative } from "./interview.ts";
+import { summarize } from "./context.ts";
 import { ProviderFailure, complete, providerTimeout } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
@@ -181,10 +182,15 @@ async function draft(chat: Chat, profile: Profile, data: Evidence, instructions:
     askFirst: data.available.map(fact => fact.id),
     revision: chat.revisionRequest, previous: chat.letter && data.usable(chat.letter.text) ? chat.letter.text : undefined,
   };
-  const raw = await complete(turn.selection, key!, [{ role: "applicant", text: JSON.stringify(context) }],
+  // Recheck earlier versions against today's permissions. The current request and
+  // previous letter already have dedicated fields in the structured prompt.
+  const history = chat.letter ? chat.messages.slice(0, -2).map(message =>
+    data.usable(message.text) ? message : { ...message, text: "[Скрыто]" }) : [];
+  const fixed = { role: "applicant" as const, text: JSON.stringify(context) };
+  const raw = await complete(turn.selection, key!, [...history, fixed],
     prompt, async event => {
-      if (event.type === "usage") await emit(event);
-    });
+      if (event.type !== "delta") await emit(event);
+    }, undefined, { limits: turn.limits, compact: () => [...summarize(history, chat.answers, chat.letterIndices), fixed] });
   return decodeReply(raw, key!) as Reply;
 }
 
@@ -212,6 +218,8 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
   }
   if (!validText(letter, letterLimit) || !data.usable(letter) || /<[^<>]*>/.test(letter) ||
     !groundedClaims(letter, data, chat.vacancy!.title)) throw invalid;
+  chat.letterIndices ??= [];
+  chat.letterIndices.push(chat.messages.length);
   chat.letter = { text: letter.trim(), operationId };
   delete chat.revisionRequest;
   delete chat.early;

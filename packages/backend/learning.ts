@@ -6,13 +6,14 @@ import { complete, ProviderFailure } from "./providers.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export function markMerge(chat: Chat, previous: Chat, selection: Merge["selection"], lease: number) {
+export function markMerge(chat: Chat, previous: Chat, turn: Pick<Merge, "selection" | "limits">, lease: number) {
   if (!chat.letter || chat.letter.operationId === previous.letter?.operationId || !chat.answers) return;
   const fresh = chat.answers.filter(answer => answer.index > (chat.mergedThrough ?? -1));
   if (!fresh.length) return;
   chat.merges ??= [];
   chat.mergedThrough = fresh.at(-1)!.index;
-  chat.merges.push({ letter: chat.letter.operationId, from: fresh[0].index, through: fresh.at(-1)!.index, selection, lease });
+  chat.merges.push({ letter: chat.letter.operationId, from: fresh[0].index, through: fresh.at(-1)!.index,
+    selection: turn.selection, limits: turn.limits, lease });
 }
 
 function simulate(text: string, answer: Answer): Fact["kind"] | undefined {
@@ -48,7 +49,7 @@ async function proposals(batch: Merge, answers: Source[], profile: Profile, usag
   if (!key || input.includes(key)) throw new ProviderFailure("incomplete");
   const result = await complete(batch.selection, key, [{ role: "applicant", text: input }], prompt, async event => {
     if (event.type === "usage") usage(event.usage);
-  });
+  }, undefined, { limits: batch.limits });
   const data = decodeReply(result, key) as { facts: Proposal[] };
   if (!Array.isArray(data.facts) || data.facts.length > 40 || JSON.stringify(data).includes(key) ||
       data.facts.some(item => typeof item?.negative !== "boolean" || typeof item.sensitive !== "boolean")) {

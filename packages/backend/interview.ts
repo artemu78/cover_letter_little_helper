@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validText, type Chat, type Interview, type Profile, type Turn } from "@helper/contracts";
+import { summarize } from "./context.ts";
 import { complete, ProviderFailure } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "interview.md"), "utf8");
@@ -201,10 +202,11 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
     const context = JSON.stringify({ vacancy: chat.vacancy, languages, instructions, facts: profile.facts,
       reconfirm: profile.facts.filter(due).map(fact => fact.id),
       stories: profile.stories, interview: state, previousAssumption: previous?.assumption });
-    const messages = [...chat.messages, { role: "applicant" as const, text: context }];
+    const fixed = { role: "applicant" as const, text: context };
+    const messages = [...chat.messages, fixed];
     const raw = await complete(turn.selection, key!, messages, prompt, async event => {
-      if (event.type === "usage") await emit(event);
-    });
+      if (event.type !== "delta") await emit(event);
+    }, undefined, { limits: turn.limits, compact: () => [...summarize(chat.messages, chat.answers), fixed] });
     reply = parseReply(decodeReply(raw, key!), state, profile, unresolved);
     reply ??= missedReconfirmation(chat, state, profile, english);
   } else if (declined && state.current) {

@@ -20,11 +20,19 @@ export interface Selection {
   model: string;
 }
 
-export interface Model {
-  id: string;
+export interface Limits {
   contextWindow?: number;
   inputLimit?: number;
   outputLimit?: number;
+}
+
+export interface Model extends Limits {
+  id: string;
+}
+
+export function isLimits(value: unknown): value is Limits {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.entries(value).every(([name, count]) =>
+    ["contextWindow", "inputLimit", "outputLimit"].includes(name) && Number.isSafeInteger(count) && count > 0);
 }
 
 export interface Usage {

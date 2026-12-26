@@ -1,11 +1,12 @@
-import { ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
+import { TransactionCanceledException, ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
 import { legacyPrompt } from "./interview.ts";
 import {
-  decisions, letterLimit, validText, validId, languages, supportsSimulation, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  decisions, letterLimit, validText, validId, languages, supportsSimulation, isVacancy, isLimits, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
   type Chat, type Event, type Message, type Turn, type Profile, type Merge, type LearningDecision,
 } from "@helper/contracts";
+import { summarize } from "./context.ts";
 import { respond } from "./letter.ts";
 import { hasConsent } from "./consent.ts";
 import { profileWrites, readProfile } from "./profile-store.ts";
@@ -66,15 +67,16 @@ function validLanguages(value?: LanguageChoices) {
 
 function parseTurn(body: unknown): Turn | undefined {
   if (!body || typeof body !== "object") return;
-  const { operationId, expectedRevision, text, action, retryOf, selection, languages, decision } = body as Turn;
+  const { operationId, expectedRevision, text, action, retryOf, selection, limits, languages, decision } = body as Turn;
   if (typeof operationId !== "string" || !/^[\w-]{1,64}$/.test(operationId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       typeof text !== "string" || !text.trim() || text.length > 2000) return;
-  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages", "decision"].includes(key))) return;
+  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "limits", "languages", "decision"].includes(key))) return;
   if (languages !== undefined && !validLanguages(languages)) return;
   if (selection !== undefined && !isSelection(selection)) return;
+  if (limits !== undefined && (!selection || !isLimits(limits))) return;
   if (decision !== undefined && typeof decision !== "string") return;
-  const fields = { operationId, expectedRevision, text, selection, languages, decision };
+  const fields = { operationId, expectedRevision, text, selection, limits, languages, decision };
   if (action === "answer" && retryOf === undefined) return { ...fields, action };
   if (action === "retry" && typeof retryOf === "string" && /^[\w-]{1,64}$/.test(retryOf)) {
     return { ...fields, action, retryOf };
@@ -117,7 +119,7 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
 }
 
 async function canStart(chatId: string, chat: Chat, turn: Turn, now: number) {
-  if (chat.revision !== turn.expectedRevision || chat.messages.length >= 40) return false;
+  if (chat.revision !== turn.expectedRevision) return false;
   if (chat.decision && chat.decision.kind !== "question") {
     const options = decisions[chat.decision.kind];
     if (!turn.decision || !Object.hasOwn(options, turn.decision) ||
@@ -310,20 +312,21 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
     });
-    return complete(turn.selection, providerKey!, messages, legacyPrompt + "\n" + instructions, emit);
+    return complete(turn.selection, providerKey!, messages, legacyPrompt + "\n" + instructions, emit, undefined, {
+      limits: turn.limits, compact: () => summarize(messages),
+    });
   };
   let failure: Update | undefined;
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
     next.messages = output.messages;
-    markMerge(next, chat, turn.selection, Date.now() + providerTimeout + 2000);
+    markMerge(next, chat, turn, Date.now() + providerTimeout + 2000);
     chat = next;
   } catch (error) {
-    failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure } : uncertain;
+    failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure, notice: error.notice } : uncertain;
   }
   if (turn.selection) {
     const usage = op.events.filter(event => event.type === "usage");
-    if (!usage.length) addUsage(chat, { type: "usage" });
     for (const event of usage) addUsage(chat, event);
   }
   if (!failure) {
@@ -333,7 +336,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   await emit(failure ?? { type: "done" });
   const batch = chat.merges?.at(-1);
   if (!failure && batch?.letter === turn.operationId) {
-    await enrich(session, chatId, chat, batch, providerKey, op.started! + 20000);
+    await enrich(session, chatId, chat, batch, providerKey, op.started! + 20000, profile);
   }
   return { status: 200, data: op.events };
 }
@@ -387,20 +390,48 @@ async function saveLearning(session: Session, chatId: string, before: Chat, next
   await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
 }
 
-async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge, key?: string, deadline = Infinity) {
-  let candidates = batch.candidates;
-  try {
-    if (batch.selection && Date.now() + providerTimeout + 1000 > deadline) throw new Error("Insufficient time");
-    let profile = await readProfile(session);
-    if (!candidates) {
-      candidates = await extract(chat, batch, profile, usage => addUsage(chat, { type: "usage", usage }), key);
-      if (batch.selection) profile = await readProfile(session);
+// Rebase validated candidates and the usage for this call together. The batch
+// lease prevents a late completion from applying twice after a retry.
+async function commitLearning(session: Session, chatId: string, batch: Merge, usage: Update[],
+  candidates: NonNullable<Merge["candidates"]>, deadline: number) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await loadChat(chatId);
+    if (!("chat" in result)) return;
+    const { chat } = result;
+    const pending = chat.merges?.find(item => item.letter === batch.letter);
+    if (!pending || pending.lease !== batch.lease) return;
+    if (chat.active && running(await readOperation(chatId, chat.active), Date.now())) {
+      if (Date.now() >= deadline) throw new Error("Concurrent turn");
+      await delay(100);
+      attempt--;
+      continue;
     }
+    const profile = await readProfile(session);
     const next = structuredClone(chat);
     next.merges = next.merges!.filter(item => item.letter !== batch.letter);
+    for (const event of usage) addUsage(next, event);
     const updated = merge(next, profile, candidates);
-    await saveLearning(session, chatId, chat, next, updated && { profile, updated });
-  } catch {
+    try {
+      await saveLearning(session, chatId, chat, next, updated && { profile, updated });
+      return;
+    } catch (error) {
+      if (!(error instanceof TransactionCanceledException) || error.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed") throw error;
+    }
+  }
+  throw new Error("Concurrent update");
+}
+
+async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge, key: string | undefined, deadline: number, startingProfile?: Profile) {
+  let candidates = batch.candidates;
+  const usage: Update[] = [];
+  try {
+    if (batch.selection && Date.now() + providerTimeout + 1000 > deadline) throw new Error("Insufficient time");
+    if (!candidates) {
+      const profile = startingProfile ?? await readProfile(session);
+      candidates = await extract(chat, batch, profile, value => usage.push({ type: "usage", usage: value }), key);
+    }
+    await commitLearning(session, chatId, batch, usage, candidates, deadline);
+  } catch (error) {
     // The letter is already durable. Preserve validated candidates for a write-only retry.
     const result = await loadChat(chatId);
     if (!("chat" in result)) return;
@@ -409,7 +440,8 @@ async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge
     if (!retry || retry.lease !== batch.lease) return;
     delete retry.lease;
     retry.candidates = candidates;
-    if (pending.revision === chat.revision) pending.usage = chat.usage;
+    if (error instanceof ProviderFailure) retry.notice = error.notice;
+    for (const event of usage) addUsage(pending, event);
     await saveLearning(session, chatId, result.chat, pending);
   }
 }
@@ -419,15 +451,20 @@ async function retryLearning(session: Session, chatId: string, chat: Chat, decis
   if (!batch || (batch.lease ?? 0) > Date.now()) return conflict;
   if (batch.selection && !batch.candidates) {
     if (!isProviderKey(key) || !isSelection(decision.selection) ||
-        batch.selection.provider !== decision.selection.provider || batch.selection.model !== decision.selection.model ||
+        (decision.limits !== undefined && !isLimits(decision.limits)) ||
         JSON.stringify(chat).includes(key)) return conflict;
-    if (!await hasConsent(session, batch.selection.provider)) return { status: 403, data: { error: "consentRequired" } };
+    if (!await hasConsent(session, decision.selection.provider)) return { status: 403, data: { error: "consentRequired" } };
   }
   const claimed = structuredClone(chat);
   const pending = claimed.merges!.find(item => item.letter === batch.letter)!;
+  if (pending.selection && !pending.candidates) {
+    pending.selection = decision.selection;
+    pending.limits = decision.limits;
+    delete pending.notice;
+  }
   pending.lease = Date.now() + providerTimeout + 2000;
   await saveLearning(session, chatId, chat, claimed);
-  await enrich(session, chatId, claimed, pending, key);
+  await enrich(session, chatId, claimed, pending, key, Date.now() + 20000);
   return restoreChat(chatId);
 }
 

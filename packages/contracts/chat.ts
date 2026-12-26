@@ -1,4 +1,4 @@
-import type { Selection, Usage } from "./providers.ts";
+import type { Limits, Selection, Usage } from "./providers.ts";
 import type { Fact } from "./profile.ts";
 
 export interface Answer {
@@ -18,6 +18,8 @@ export interface Candidate {
 }
 
 export interface Merge {
+  limits?: Limits;
+  notice?: string;
   letter: string;
   from: number;
   through: number;
@@ -27,6 +29,7 @@ export interface Merge {
 }
 
 export interface LearningDecision {
+  limits?: Limits;
   expectedRevision: number;
   action: "retry" | "save" | "replace" | "decline";
   id: string;
@@ -57,6 +60,7 @@ export interface Interview {
 }
 
 export interface Turn {
+  limits?: Limits;
   languages?: LanguageChoices;
   selection?: Selection;
   operationId: string;
@@ -120,6 +124,7 @@ export interface Chat {
   revisionRequest?: string;
   early?: boolean;
   letter?: { text: string; operationId: string };
+  letterIndices?: number[];
   warning?: string;
   interview?: Interview;
   languages?: LanguageChoices;
@@ -139,6 +144,7 @@ export interface Event {
   sequence: number;
   type: "progress" | "delta" | "usage" | "done" | "error";
   text?: string;
+  notice?: string;
   tokens?: number;
   usage?: Usage;
   failure?: "invalidKey" | "provider" | "context" | "incomplete";
