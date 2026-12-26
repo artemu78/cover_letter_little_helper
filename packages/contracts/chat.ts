@@ -20,6 +20,7 @@ export interface Interview {
   current?: string;
   assumption?: string;
   evidence?: string[];
+  confirmedOutcomes?: string[];
 }
 
 export interface Turn {
@@ -75,6 +76,7 @@ export type Decision = keyof typeof decisions.conflict | keyof typeof decisions.
 export interface Chat {
   decision?: { kind: "conflict" | "question" } | { kind: "ask"; fingerprint: string };
   choice?: "personal" | "employer";
+  conflictVersion?: number;
   permissions?: { fingerprint: string; approved: boolean }[];
   revisionRequest?: string;
   early?: boolean;

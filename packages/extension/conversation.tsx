@@ -6,6 +6,7 @@ import {
 import { Letter } from "./letter.tsx";
 import { savedModel, verify } from "./connection.ts";
 
+const updateRequired = "Обновите локальный сервер для поддержки сопроводительных писем.";
 const failures = {
   invalidKey: "Проверьте API-ключ провайдера.",
   provider: "Ошибка провайдера. Проверьте модель и доступ.",
@@ -59,7 +60,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       },
       credentials: "omit", redirect: "error", cache: "no-store",
       body: turn && JSON.stringify(turn),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(27000),
     });
     if (response.status === 410) {
       if (mounted.current) onExpired();
@@ -73,18 +74,37 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     return response;
   }
 
-  async function saveLetter(text: string) {
+  async function verifyCapabilities() {
+    const health = await verify(id);
+    if (health.capabilities[1] !== "interview") {
+      throw new Error("Обновите локальный сервер для поддержки интервью.");
+    }
+    if (status?.vacancy && health.capabilities[2] !== "letter") throw new Error(updateRequired);
+  }
+
+  async function saveLetter(text: string, expectedRevision: number) {
     if (!status || running.current) throw new Error("Проверьте статус чата.");
     running.current = true;
     setBusy(true);
     try {
-      await verify(id);
-      const response = await request(chatsPath + chatId + "/letter", { text, expectedRevision: status.revision });
+      await verifyCapabilities();
+      const response = await request(chatsPath + chatId + "/letter", { text, expectedRevision });
       if (!response.ok) throw new Error("Чат изменился.");
       const saved = await response.json() as Chat | Status;
-      if (!mounted.current) return;
+      if (!mounted.current) throw new Error("Чат закрыт.");
       setStatus(saved);
       onActivity(saved.expires);
+      setProgress("");
+    } catch (error) {
+      if (!mounted.current) throw error;
+      setFailed(true);
+      const current = await readStatus();
+      if (!mounted.current) throw error;
+      setFailed(false);
+      setStatus(current);
+      setProgress("");
+      onActivity(current.expires);
+      if (current.letter?.text !== text) throw error;
     } finally {
       running.current = false;
       setBusy(false);
@@ -106,9 +126,13 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   async function readStatus(operationId?: string) {
     const path = operationId ? operationPath(chatId, operationId) : chatsPath + chatId;
     for (let attempt = 0; attempt < 3 && mounted.current; attempt++) {
-      await verify(id);
+      const health = await verify(id);
       const response = await request(path);
-      if (response.status !== 404) return await response.json() as Chat | Status;
+      if (response.status !== 404) {
+        const saved = await response.json() as Chat | Status;
+        if (saved.vacancy && health.capabilities[2] !== "letter") throw new Error(updateRequired);
+        return saved;
+      }
       if (!operationId) throw new Error("Чат не найден.");
       if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 750));
     }
@@ -120,12 +144,12 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     if (!retry) setText("");
     await clearPending(operationId);
     // A different device may have advanced the chat since this operation finished.
-    return saved.latest && saved.latest !== saved.turn.operationId;
+    return saved.latest !== saved.turn.operationId;
   }
 
   async function recover(draft?: Draft) {
     let operationId = draft?.operationId;
-    for (let attempt = 0; attempt < 20 && mounted.current; attempt++) {
+    for (let attempt = 0; attempt < 34 && mounted.current; attempt++) {
       const saved = await readStatus(operationId);
       if (!mounted.current) return;
       onActivity(saved.expires);
@@ -169,10 +193,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       turn.languages = choices;
       const selected = await savedModel(id);
       if (selected) turn.selection = { provider: selected.provider, model: selected.model };
-      const health = await verify(id);
-      if (health.capabilities[1] !== "interview") {
-        throw new Error("Обновите локальный сервер для поддержки интервью.");
-      }
+      await verifyCapabilities();
       const pending = await navigator.locks.request(key, async () => {
         const previous = (await chrome.storage.session.get(key))[key] as Draft | undefined;
         if (previous?.operationId) throw new Error("Проверьте статус отправленного сообщения.");
@@ -306,8 +327,8 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
       status && status.calls > 0 && <small>Вызовов симулятора: {status.calls}</small>}
     {status?.warning && <p role="alert">{status.warning}</p>}
-    {status?.letter && status.vacancy && <Letter key={status.letter.operationId} tab={tab} chat={chat}
-      saved={status.letter.text} busy={busy} onSave={saveLetter} />}
+    {status?.letter && status.vacancy && <Letter tab={tab} chat={chat} storageKey={key + "/letter"}
+      saved={status.letter.text} revision={status.revision} busy={busy} onSave={saveLetter} />}
     {actions()}
   </section>;
 }

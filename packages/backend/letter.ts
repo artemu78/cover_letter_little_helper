@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn,
+  generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn, type Preferences,
 } from "@helper/contracts";
 import { decodeReply, disclosesFact, interview } from "./interview.ts";
-import { ProviderFailure, complete } from "./providers.ts";
+import { ProviderFailure, complete, providerTimeout } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
 type Emit = Parameters<typeof complete>[4];
@@ -15,15 +15,19 @@ const damaging = (text: string) =>
 const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
 const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
-function applyDecision(chat: Chat, turn: Turn) {
+function applyDecision(chat: Chat, turn: Turn, version: number) {
   const { text } = turn;
   const decision = chat.decision;
   delete chat.decision;
+  if (chat.conflictVersion !== version) {
+    delete chat.choice;
+    delete chat.conflictVersion;
+  }
   if (text.trim() === generateNow) {
     chat.early = true;
     delete chat.revisionRequest;
   } else if (decision?.kind === "conflict") {
-    chat.choice = turn.decision === "personal" ? "personal" : "employer";
+    if (chat.conflictVersion === version) chat.choice = turn.decision === "personal" ? "personal" : "employer";
   } else if (decision?.kind === "ask") {
     chat.permissions ??= [];
     chat.permissions.push({ fingerprint: decision.fingerprint, approved: turn.decision === "approve" });
@@ -36,6 +40,22 @@ function applyDecision(chat: Chat, turn: Turn) {
   }
 }
 
+function names(fact: Fact) {
+  const tokens = fact.value.match(/[\p{L}\d-]+/gu) ?? [];
+  return tokens.filter((word, index) => {
+    if (tokens.length === 1) return true;
+    if (!/^\p{Lu}/u.test(word)) return false;
+    return index > 0 || !/(?:ed|ил[аи]?|ал[аи]?|ял[аи]?)$/i.test(word);
+  }).map(word => word.toLowerCase());
+}
+
+function variants(name: string) {
+  if (!/^[а-яё]{3,}$/i.test(name)) return [name];
+  const stem = name.replace(/[аяь]$/i, "");
+  const endings = ["а", "я", "у", "ю", "е", "ы", "и", "ом", "ем", "ой", "ей", "ою", "ею", "ью"];
+  return [name, ...endings.map(ending => stem + ending)];
+}
+
 function evidence(chat: Chat, profile: Profile) {
   const eligible = profile.facts.filter(fact => fact.confirmed && !damaging(fact.value) && !sensitive.test(fact.value));
   const asked = eligible.filter(fact => fact.disclosure === "Ask first");
@@ -45,19 +65,18 @@ function evidence(chat: Chat, profile: Profile) {
   const ids = new Set(permitted.map(fact => fact.id));
   const blockedStories = profile.stories.filter(story => !story.factIds.every(id => ids.has(id)));
   const blockedText = blockedStories.map(story => story.text.trim().toLowerCase());
-  const names = (value: string) => value.match(/(?<![\p{L}\d])\p{Lu}[\p{L}\d-]{2,}/gu) ?? [];
-  const publicNames = new Set(permitted.flatMap(fact => names(fact.value)));
+  const publicNames = new Set(permitted.flatMap(names));
   const hidden = profile.facts.filter(fact => !ids.has(fact.id));
-  const restrictedNames = new Set(hidden.flatMap(fact => names(fact.value))
-    .filter(name => !publicNames.has(name)).map(name => name.toLowerCase()));
+  const restrictedNames = new Set(hidden.flatMap(names).filter(name => !publicNames.has(name)).flatMap(variants));
   const safe = (text: string) => !damaging(text) && !disclosesFact(text, profile, ids) &&
     !blockedText.some(value => text.toLowerCase().includes(value)) &&
     !text.toLowerCase().split(/[^\p{L}\d-]+/u).some(word => restrictedNames.has(word));
   const usable = (text: string) => safe(text) && !sensitive.test(text);
   const stories = profile.stories.filter(story => usable(story.text));
   const answers = chat.interview?.evidence?.filter(usable) ?? [];
+  const confirmedOutcomes = chat.interview?.confirmedOutcomes?.filter(usable) ?? [];
   const available = asked.filter(fact => !permission(fact));
-  return { permitted, stories, answers, available, safe, usable };
+  return { permitted, stories, answers, confirmedOutcomes, available, safe, usable };
 }
 
 type Evidence = ReturnType<typeof evidence>;
@@ -75,7 +94,9 @@ function groundedClaims(text: string, data: Evidence, title: string) {
   const speed = (value: string) =>
     /(?:became|got|were|ran|loaded|worked) faster|made [^\n.]{1,60} faster/i.test(value) ||
     /ускорил[аоись]*|стал[аои]? быстрее|сократил[аоись]* время/i.test(value);
-  if (speed(text) && !sources.some(speed)) return false;
+  const confirmedSpeed = data.confirmedOutcomes.some(value => /faster|быстрее|ускор|сократил.*время/i.test(value));
+  if (speed(text) && !confirmedSpeed && !sources.some(speed)) return false;
+  sources.push(...data.confirmedOutcomes);
   const supported = new Set(sources.flatMap(numbers));
   return numbers(text).every(number => supported.has(number));
 }
@@ -129,7 +150,8 @@ async function draft(chat: Chat, profile: Profile, data: Evidence, instructions:
   const context = {
     vacancy: chat.vacancy, language: chat.languages!.letter, interviewLanguage: chat.languages!.interview,
     instructions, choice: chat.choice, early: chat.early, profile: profile.facts,
-    permitted: data.permitted, stories: data.stories, answers: data.answers, askFirst: data.available.map(fact => fact.id),
+    permitted: data.permitted, stories: data.stories, answers: data.answers, confirmedOutcomes: data.confirmedOutcomes,
+    askFirst: data.available.map(fact => fact.id),
     revision: chat.revisionRequest, previous: chat.letter && data.usable(chat.letter.text) ? chat.letter.text : undefined,
   };
   const raw = await complete(turn.selection, key!, [{ role: "applicant", text: JSON.stringify(context) }],
@@ -169,7 +191,8 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
   return chat.letter.text;
 }
 
-export async function respond(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, key?: string) {
+export async function respond(chat: Chat, turn: Turn, profile: Profile, preferences: Preferences, emit: Emit, lease: number, key?: string) {
+  const { instructions, version } = preferences;
   chat.languages = turn.languages ?? chat.languages ?? { interview: "auto", letter: "auto" };
   chat.interview ??= { skipped: [], answered: [] };
   if (!chat.decision && !chat.letter && turn.text.trim() !== generateNow) {
@@ -177,15 +200,17 @@ export async function respond(chat: Chat, turn: Turn, profile: Profile, instruct
     chat.interview = result.state;
     if (result.text) return result.text;
   }
-  applyDecision(chat, turn);
+  applyDecision(chat, turn, version);
   delete chat.interview.current;
   delete chat.interview.assumption;
   if (sensitive.test(chat.vacancy!.description)) {
     chat.warning = "Работодатель запрашивает чувствительные данные. Проверьте запрос перед отправкой.";
   }
   const data = evidence(chat, profile);
+  if (turn.selection && Date.now() + providerTimeout + 1000 > lease) throw new ProviderFailure("incomplete");
   const reply = await draft(chat, profile, data, instructions, turn, emit, key);
   const text = accept(chat, reply, data, turn.operationId);
+  if (chat.decision?.kind === "conflict") chat.conflictVersion = version;
   // Validate the entire reply before any text becomes visible or enters the operation log.
   for (const part of text.match(/.{1,120}/gsu)!) await emit({ type: "delta", text: part });
   if (!turn.selection) await emit({ type: "usage", tokens: text.length });

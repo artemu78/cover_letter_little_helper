@@ -14,16 +14,16 @@ function application(site: Site, url: string, vacancyId: string, text: string | 
   if (!form || field.matches(":disabled, [readonly]") || !field.getClientRects().length ||
     getComputedStyle(field).visibility !== "visible" || field.closest("[hidden], [inert]")) return false;
   const ids = [form.dataset.vacancyId, form.dataset.jobId, form.dataset.jobPostingId].filter(id => id !== undefined);
-  for (const input of form.querySelectorAll<HTMLInputElement>(
-    'input[name="vacancyId"], input[name="vacancy_id"], input[name="jobId"], input[name="jobPostingId"]',
-  )) ids.push(input.value);
+  const names = ["vacancyId", "vacancy_id", "jobId", "jobPostingId"];
+  for (const control of Array.from(form.elements)) {
+    if (control instanceof HTMLInputElement && names.includes(control.name)) ids.push(control.value);
+  }
   // A missing action resolves to the current page and proves nothing about the form.
   if (form.getAttribute("action")?.trim()) {
     const target = new URL(form.action);
     if (target.origin !== location.origin) return false;
     const pathId = /\/(?:vacancy|jobs\/view)\/(\d+)(?:\/|$)/.exec(target.pathname)?.[1];
     if (pathId) ids.push(pathId);
-    const names = ["vacancyId", "vacancy_id", "jobId", "jobPostingId"];
     ids.push(...names.flatMap(name => target.searchParams.getAll(name)));
   }
   if (!ids.length || ids.some(id => id !== vacancyId)) return false;

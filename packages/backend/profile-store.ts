@@ -2,7 +2,7 @@ import {
   GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem,
 } from "@aws-sdk/client-dynamodb";
 import { emptyProfile, type Profile } from "@helper/contracts";
-import { db, TableName } from "./database.ts";
+import { chunks, db, TableName } from "./database.ts";
 import type { authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
@@ -10,8 +10,6 @@ const key = (session: Session, part = 0) => ({
   name: { S: "profile#" + session.deploymentId + (part ? "#" + part : "") },
 });
 
-// A Unicode code point occupies at most four UTF-8 bytes. Leave room for keys and metadata.
-const chunks = (profile: Profile) => JSON.stringify(profile).match(/.{1,90000}/gsu)!;
 
 export async function readProfile(session: Session): Promise<Profile> {
   const result = await db.send(new GetItemCommand({ TableName, Key: key(session), ConsistentRead: true }));

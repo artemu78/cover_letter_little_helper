@@ -72,7 +72,7 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
         request.headers["x-provider-key"] && { "X-Provider-Key": request.headers["x-provider-key"].toString() }),
     },
     body: request.method === "GET" ? undefined : body,
-    redirect: "error", signal: AbortSignal.timeout(15000),
+    redirect: "error", signal: AbortSignal.timeout(25000),
   });
   const route = chatRoute.exec(path);
   if (route && request.method === "POST") {
@@ -115,7 +115,7 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
   if (response.destroyed) return;
   if (reply?.status === 202) {
     send(await reply.json() as Event[]);
-    const deadline = Date.now() + 16000;
+    const deadline = Date.now() + 25000;
     while (!response.destroyed && Date.now() < deadline) {
       await delay(500);
       const poll = await pollStatus();

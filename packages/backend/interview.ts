@@ -110,6 +110,7 @@ function nextState(previous: Interview | undefined, answer: string, declined: bo
   const state: Interview = { skipped: [...(previous?.skipped ?? [])], answered: [...(previous?.answered ?? [])] };
   const current = previous?.current;
   if (previous?.evidence) state.evidence = [...previous.evidence];
+  if (previous?.confirmedOutcomes) state.confirmedOutcomes = [...previous.confirmedOutcomes];
   if (!current) return state;
   const gap = /^(нет опыта|не работала?|no experience|нет|no)[.!]?$/i.test(answer) ||
     /^(нет,|no,).*?(не работала?|never worked|no experience)/i.test(answer);
@@ -121,8 +122,8 @@ function nextState(previous: Interview | undefined, answer: string, declined: bo
 
 function recordEvidence(state: Interview, previous: Interview | undefined, answer: string, unresolved: boolean) {
   if (previous?.assumption && /^(да|yes)[.!]?$/i.test(answer)) {
-    state.evidence ??= [];
-    state.evidence.push(previous.assumption);
+    state.confirmedOutcomes ??= [];
+    state.confirmedOutcomes.push(previous.assumption);
   } else if (state.current && !unresolved && answer !== "Пропустить") {
     state.evidence ??= [];
     state.evidence.push(answer);

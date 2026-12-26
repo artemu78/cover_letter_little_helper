@@ -5,16 +5,53 @@ import { insert } from "./insertion.ts";
 interface Props {
   tab: chrome.tabs.Tab;
   chat: ChatSummary;
+  storageKey: string;
   saved: string;
+  revision: number;
   busy: boolean;
-  onSave: (text: string) => Promise<void>;
+  onSave: (text: string, revision: number) => Promise<void>;
 }
 
-export function Letter({ tab, chat, saved, busy, onSave }: Readonly<Props>) {
-  const [text, setText] = useState(saved);
+interface Draft {
+  text: string;
+  revision: number;
+}
+
+export function Letter({ tab, chat, storageKey, saved, revision, busy, onSave }: Readonly<Props>) {
+  const [draft, setDraft] = useState<Draft>();
+  const [ready, setReady] = useState(false);
+  const text = draft?.text ?? saved;
+  const changed = !!draft && draft.revision !== revision && text !== saved;
   const [notice, setNotice] = useState("");
   const [matching, setMatching] = useState(false);
   const [working, setWorking] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void navigator.locks.request(storageKey, async () => {
+      const current = (await chrome.storage.session.get(storageKey))[storageKey] as Draft | undefined;
+      if (!active) return;
+      setDraft(current);
+      setReady(true);
+    }).catch(() => {
+      if (!active) return;
+      setReady(true);
+      setNotice("Не удалось восстановить черновик.");
+    });
+    return () => { active = false; };
+  }, [storageKey]);
+
+  function update(next?: Draft) {
+    setDraft(next);
+    setNotice("");
+    void navigator.locks.request(storageKey, async () => {
+      if (next) return chrome.storage.session.set({ [storageKey]: next });
+      const current = (await chrome.storage.session.get(storageKey))[storageKey] as Draft | undefined;
+      if (current?.revision === draft?.revision && current?.text === draft?.text) {
+        await chrome.storage.session.remove(storageKey);
+      }
+    }).catch(() => setNotice("Не удалось сохранить черновик в Chrome."));
+  }
+
   useEffect(() => {
     if (!chat.site) return;
     let active = true;
@@ -37,7 +74,8 @@ export function Letter({ tab, chat, saved, busy, onSave }: Readonly<Props>) {
     setNotice("");
     try {
       if (action === "save") {
-        await onSave(text);
+        await onSave(text, draft!.revision);
+        update();
         setNotice("Письмо сохранено");
       } else if (action === "copy") {
         await navigator.clipboard.writeText(text);
@@ -54,18 +92,26 @@ export function Letter({ tab, chat, saved, busy, onSave }: Readonly<Props>) {
     }
   }
 
-  return <fieldset className="letter" disabled={working}>
+  return <fieldset className="letter" disabled={working || !ready}>
     <label htmlFor="letter">Сопроводительное письмо</label>
-    <textarea id="letter" value={text} rows={8} maxLength={letterLimit} onChange={event => {
-      setText(event.target.value);
-      setNotice("");
+    <textarea id="letter" value={text} rows={8} maxLength={letterLimit} disabled={busy} onChange={event => {
+      const value = event.target.value;
+      update(value === saved ? undefined : { text: value, revision: draft?.revision ?? revision });
     }} />
+    {changed && <div>
+      <p role="alert">Письмо изменилось. Выберите, какую версию оставить.</p>
+      <p>{saved}</p>
+      <div className="decisions">
+        <button type="button" disabled={busy} onClick={() => update()}>Загрузить сохранённое</button>
+        <button type="button" disabled={busy} onClick={() => update({ text, revision })}>Оставить мой текст</button>
+      </div>
+    </div>}
     <div className="decisions">
-      <button type="button" disabled={busy || text === saved || !text.trim()} onClick={() => void act("save")}>
+      <button type="button" disabled={busy || changed || text === saved || !text.trim()} onClick={() => void act("save")}>
         Сохранить письмо
       </button>
-      <button type="button" disabled={!text.trim()} onClick={() => void act("copy")}>Копировать</button>
-      {matching && <button type="button" disabled={!text.trim()} onClick={() => void act("insert")}>
+      <button type="button" disabled={changed || !text.trim()} onClick={() => void act("copy")}>Копировать</button>
+      {matching && <button type="button" disabled={changed || !text.trim()} onClick={() => void act("insert")}>
         Вставить в форму
       </button>}
     </div>

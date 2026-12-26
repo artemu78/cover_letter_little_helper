@@ -91,7 +91,10 @@ function services(t: TestContext, response = stream, withProfile = true, extraFa
     }
     assert.ok(command instanceof TransactWriteItemsCommand);
     for (const { Put, Update } of command.input.TransactItems!) {
-      if (Put) records.set(Put.Item!.name.S!, Put.Item!);
+      if (Put) {
+        assert.ok(Buffer.byteLength(JSON.stringify(Put.Item)) < 400 * 1024, "DynamoDB item exceeds 400 KiB");
+        records.set(Put.Item!.name.S!, Put.Item!);
+      }
       if (Update) records.set(Update.Key!.name.S!, {
         revision: Update.ExpressionAttributeValues![":next"], instructions: Update.ExpressionAttributeValues![":instructions"],
       });
@@ -128,6 +131,93 @@ test("CV analysis and interviews require consent and an approved profile respect
   const turn = { action: "answer", operationId: "first", expectedRevision: 0, text: "Опыт", selection };
   assert.equal((await post("/v1/chats/one/turns", turn)).statusCode, 403);
   assert.equal(calls.length, 0);
+});
+
+test("Long multibyte revisions survive restoration and edits within DynamoDB item limits", async t => {
+  const versions = Array.from({ length: 19 }, (_, index) => "研".repeat(3990) + String.fromCharCode(65 + index));
+  let index = 0;
+  services(t, url => stream(url, JSON.stringify({ letter: versions[index++] })));
+  const { send, read, request, chat } = await letterApi({ provider: "openai", model: "example" })("研".repeat(30000));
+  await send("Сгенерировать сейчас");
+  for (let i = 1; i < versions.length; i++) {
+    const result = await send("研".repeat(2000));
+    assert.equal(result.events.at(-1).type, "done", JSON.stringify(result.events.at(-1)));
+  }
+  const saved = await read();
+  assert.deepEqual(saved.messages.filter((m: { role: string }) => m.role === "assistant")
+    .map((m: { text: string }) => m.text), versions);
+  await request(chat + "/letter", { text: "Готово", expectedRevision: saved.revision }, "PATCH");
+  assert.equal((await read()).letter.text, "Готово");
+  assert.deepEqual((await read()).messages, saved.messages);
+});
+
+test("The interview and draft fit one operation when both model calls take eight seconds", async t => {
+  let now = 1700000000000;
+  t.mock.method(Date, "now", () => now);
+  const responses = [{ done: true }, { letter: "I worked with SQL." }];
+  services(t, url => {
+    now += 8000;
+    return stream(url, JSON.stringify(responses.shift()));
+  });
+  const { send } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  const saved = await send("Начать интервью");
+  assert.equal(saved.letter.text, "I worked with SQL.");
+  assert.equal(saved.usage.input, 20);
+  assert.equal(saved.events.at(-1).type, "done");
+});
+
+test("A failed revision is superseded by a saved edit, even after an interrupted operation expires", async t => {
+  let interrupted = false;
+  const clock = t.mock.method(Date, "now", () => 1700000000000);
+  services(t, url => {
+    if (interrupted) clock.mock.mockImplementation(() => 1700000030000);
+    return stream(url, JSON.stringify({ letter: interrupted ? "I work with SQL." : "I worked with SQL." }));
+  });
+  const { send, read, request, chat } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Сгенерировать сейчас");
+  interrupted = true;
+  const result = await handler({ httpMethod: "POST", path: "/v1/" + chat + "/turns",
+    headers: { ...headers, "X-Provider-Key": "example-key" }, body: JSON.stringify({
+      action: "answer", text: "Make shorter", expectedRevision: 2, operationId: "interrupted",
+      selection: { provider: "openai", model: "example" },
+    }) });
+  assert.equal(result.statusCode, 503);
+  const failed = await read();
+  assert.equal(failed.events.at(-1).uncertain, true);
+  const edit = { expectedRevision: failed.revision, text: "My edit" };
+  const saved = await request(chat + "/letter", edit, "PATCH");
+  assert.equal(saved.active, undefined);
+  assert.equal(saved.latest, undefined);
+  assert.equal((await read()).letter.text, edit.text);
+  assert.equal((await read()).events, undefined);
+});
+
+test("Confirmed outcomes support a result, while private names and their inflections stay out", async t => {
+  const replies = [
+    { requirement: "SQL", question: "How did you use SQL?" },
+    { requirement: "SQL", assumption: "Did reports load faster?" },
+    { done: true },
+    { letter: "I worked with SQL. Reports became faster." },
+    { letter: "Работал в Яндексе." },
+    { letter: "I worked on the Atlas service." },
+  ];
+  const calls = services(t, url => stream(url, JSON.stringify(replies.shift())), true, [
+    { id: "atlas", kind: "project", value: "Worked on Atlas", confirmed: true, disclosure: "Private", source: "cv" },
+    { id: "employer", kind: "employer", value: "Яндекс", confirmed: true, disclosure: "Private", source: "cv" },
+  ]);
+  const { send } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Начать интервью");
+  await send("I worked with SQL to speed up reports.");
+  const saved = await send("Yes");
+  const input = await letterContext(calls[3]);
+  assert.deepEqual(input.answers, ["I worked with SQL to speed up reports."]);
+  assert.deepEqual(input.confirmedOutcomes, ["Did reports load faster?"]);
+  assert.equal(saved.letter.text, "I worked with SQL. Reports became faster.");
+  const rejected = await send("Переведи на русский");
+  assert.equal(rejected.events.at(-1).type, "error");
+  const retry = await send("Переведи на русский", { action: "retry", retryOf: rejected.active });
+  assert.equal(retry.events.at(-1).type, "error");
+  assert.deepEqual(retry.letter, saved.letter);
 });
 
 test("A damaging answer is excluded from the draft and an unsupported result is rejected before streaming", async t => {
@@ -190,6 +280,67 @@ test("Generation keeps its starting disclosure snapshot and refreshes it for the
   assert.ok(!context.permitted.some((fact: { id: string }) => fact.id === "atlas"));
 });
 
+test("Chrome reconciles concurrent letter saves, lost responses and revisions without losing local edits", async t => {
+  services(t);
+  const { browser, panelUrl } = await launchExtension(t);
+  let chat = "";
+  let loseResponse = false;
+  let holdRevision = false;
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const api = panelApi(() => {});
+  await browser.route(endpoint + "/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/turns")) {
+      chat = path.slice(4, -6);
+      if (holdRevision) await waiting;
+    }
+    if (path.endsWith("/letter") && loseResponse) {
+      loseResponse = false;
+      const result = await handler({ httpMethod: "PATCH", path, headers, body: route.request().postData()! });
+      assert.equal(result.statusCode, 200);
+      return route.abort();
+    }
+    return api(route);
+  });
+  const panel = await browser.newPage();
+  panel.setDefaultTimeout(5000);
+  await panel.goto(panelUrl);
+  const button = (name: string) => panel.getByRole("button", { name, exact: true });
+  await panel.getByLabel("Идентификатор развёртывания").fill(deploymentId);
+  await button("Проверить подключение").click();
+  await panel.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await button("Подключить устройство").click();
+  await panel.getByLabel("Описание вакансии").fill("SQL");
+  await button("Создать чат").click();
+  await button("Сгенерировать сейчас").click();
+  const editor = panel.getByLabel("Сопроводительное письмо", { exact: true });
+  const save = button("Сохранить письмо");
+  await editor.fill("Мои правки");
+  const remote = await handler({ httpMethod: "PATCH", path: "/v1/" + chat + "/letter", headers,
+    body: JSON.stringify({ text: "Другая версия", expectedRevision: 2 }) });
+  assert.equal(remote.statusCode, 200);
+  await save.click();
+  await panel.getByText("Другая версия", { exact: true }).waitFor();
+  assert.equal(await editor.inputValue(), "Мои правки");
+  assert.ok(await save.isDisabled());
+  await button("Оставить мой текст").click();
+  loseResponse = true;
+  await save.click();
+  await panel.getByText("Письмо сохранено", { exact: true }).waitFor();
+  assert.ok(await save.isDisabled());
+  await editor.fill("Черновик");
+  await panel.getByLabel("Сообщение").fill("Без вступления");
+  holdRevision = true;
+  await button("Изменить письмо").click();
+  await panel.locator("#letter:disabled").waitFor();
+  release();
+  await button("Загрузить сохранённое").waitFor();
+  assert.equal(await editor.inputValue(), "Черновик");
+  await button("Загрузить сохранённое").click();
+  assert.equal(await editor.inputValue(), "I work as a developer.");
+});
+
 test("Chrome edits and copies the active letter and fills only a matching application on each site", async t => {
   services(t);
   const { browser, panelUrl } = await launchExtension(t);
@@ -230,11 +381,23 @@ test("Chrome edits and copies the active letter and fills only a matching applic
     await button("Сгенерировать сейчас").click();
     const text = "Оптимизировал SQL.\n<em>30%</em>\u202e";
     await editor.fill(text);
+    await panel.bringToFront();
+    await editor.waitFor({ state: "hidden" });
+    await tab.bringToFront();
+    await editor.waitFor();
+    assert.equal(await editor.inputValue(), text);
     await button("Сохранить письмо").click();
     await panel.getByText("Письмо сохранено", { exact: true }).waitFor();
     await button("Копировать").click();
     await panel.getByText("Скопировано", { exact: true }).waitFor();
     assert.equal(copied, text);
+    await insert.waitFor();
+    await tab.locator("form").evaluate(form => {
+      form.id = "application";
+      form.insertAdjacentHTML("afterend", '<input form="application" name="vacancyId" value="8" type="hidden">');
+    });
+    await insert.waitFor({ state: "hidden" });
+    await tab.locator('input[form="application"]').evaluate(input => input.remove());
     await insert.waitFor();
     await tab.locator("form").evaluate(form => delete form.dataset.vacancyId);
     await insert.waitFor({ state: "hidden" });
@@ -273,6 +436,23 @@ test("Manual edits survive restore, reset activity and reject stale writes witho
   assert.deepEqual(await request("profile"), profile);
   const stale = await handler({ httpMethod: "PATCH", path: "/v1/" + chat + "/letter", headers, body: JSON.stringify(edit) });
   assert.equal(stale.statusCode, 409);
+});
+
+test("A changed preference invalidates the reviewed conflict and a subsequent choice", async t => {
+  services(t);
+  const { send, request } = await letterApi()("Write in English");
+  const preferences = (version: number, instructions: string) => request("applicant", { version, instructions }, "PATCH");
+  await preferences(0, "Пиши на русском");
+  assert.equal((await send("Сгенерировать сейчас")).decision.kind, "conflict");
+  await preferences(1, "Пиши на русском и кратко");
+  const choose = () => send("Личные инструкции", { decision: "personal" });
+  const changed = await choose();
+  assert.equal(changed.decision.kind, "conflict");
+  assert.equal(changed.letter, undefined);
+  const saved = await choose();
+  assert.match(saved.letter.text, /Откликаюсь/);
+  await preferences(2, "Пиши на русском и подробно");
+  assert.equal((await send("Измени вступление")).decision.kind, "conflict");
 });
 
 test("Employer conflicts and Ask first permissions stay in the vacancy, with sensitive requests flagged", async t => {
@@ -319,7 +499,7 @@ test("AI drafts and successive revisions use current permitted evidence and pres
     { id: "sql", kind: "achievement", value: "Cut SQL query time by 30%", confirmed: true, disclosure: "Public", source: "cv" },
     { id: "secret", kind: "project", value: "Закрытый проект", confirmed: true, disclosure: "Private", source: "cv" },
   ]);
-  const { send, read, request } = await letterApi({ provider: "openai", model: "example" })("Нужен SQL");
+  const { send, read, request, chat } = await letterApi({ provider: "openai", model: "example" })("Нужен SQL");
   const profile = await request("profile");
   profile.stories = [{ id: "mix", factIds: ["sql", "secret"], text: "Не публиковать название клиента" }];
   await request("profile", profile, "PATCH");
@@ -343,6 +523,11 @@ test("AI drafts and successive revisions use current permitted evidence and pres
   assert.deepEqual(failed.messages.filter((m: { role: string }) => m.role === "assistant").map((m: { text: string }) => m.text),
     [first.letter.text, second.letter.text, third.letter.text]);
   assert.equal(failed.usage.input, 50);
+  await request(chat + "/letter", { expectedRevision: failed.revision, text: "My final version" }, "PATCH");
+  const edited = await read();
+  assert.equal(edited.active, undefined);
+  assert.equal(edited.events, undefined);
+  assert.equal(edited.letter.text, "My final version");
 });
 
 async function letterContext(call: Request) {

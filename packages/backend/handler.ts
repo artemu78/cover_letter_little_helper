@@ -120,7 +120,7 @@ export async function handler(event: Request) {
   try {
     const id = await deploymentId();
     if (event.httpMethod === "GET" && event.path === "/health") {
-      const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview"] };
+      const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
       return reply(200, health);
     }
     const input = Object.fromEntries(Object.entries(event.headers).map(([key, value]) => [key.toLowerCase(), value]));
