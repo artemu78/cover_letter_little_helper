@@ -1,5 +1,5 @@
 import { endpoint } from "@helper/contracts";
-import { deploymentId } from "./database.ts";
+import { deploymentId, owner } from "./database.ts";
 import { manageDevice } from "./devices.ts";
 import { maintain } from "./retention.ts";
 
@@ -11,13 +11,16 @@ async function main() {
   }
   if (action !== "pair" && action !== "rotate" && action !== "revoke") throw new Error("Invalid command");
   const id = await deploymentId();
+  if (owner && process.env.HELPER_EXPECTED_ID && process.env.HELPER_EXPECTED_ID !== id) {
+    throw new Error("Wrong deployment");
+  }
   const details = await manageDevice(id, action === "pair" ? { action, label: argument } : { action, deviceId: argument });
-  console.log(JSON.stringify({ endpoint, deploymentId: id, ...details }));
+  console.log(JSON.stringify({ endpoint: owner ? process.env.HELPER_ENDPOINT : endpoint, owner, deploymentId: id, ...details }));
 }
 
 try {
   await main();
 } catch {
-  console.error("Проверьте запуск локального сервера и команду pair <название>, rotate <deviceId> или revoke <deviceId>.");
+  console.error("Проверьте настройки развёртывания и команду pair <название>, rotate <deviceId> или revoke <deviceId>.");
   process.exitCode = 1;
 }

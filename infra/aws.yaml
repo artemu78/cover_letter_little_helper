@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Personal Cover Letter Little Helper deployment
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    CodeUri: ../dist/backend/
+    MemorySize: 512
+    Timeout: 30
+    Environment:
+      Variables:
+        HELPER_AWS_OWNER: !Ref AWS::AccountId
+        HELPER_TABLE: !Ref Records
+        AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true'
+Resources:
+  Records:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: name
+          AttributeType: S
+      KeySchema:
+        - AttributeName: name
+          KeyType: HASH
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PersonalDeployment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:Scan
+                Resource: !GetAtt Records.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+  Api:
+    Type: AWS::Serverless::Function
+    Properties:
+      Role: !GetAtt RuntimeRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref Logs
+      Handler: cloud.api
+      ReservedConcurrentExecutions: 4
+      FunctionUrlConfig:
+        AuthType: NONE
+        InvokeMode: RESPONSE_STREAM
+  Maintenance:
+    Type: AWS::Serverless::Function
+    Properties:
+      Role: !GetAtt RuntimeRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref Logs
+      Handler: cloud.maintain
+      ReservedConcurrentExecutions: 1
+      Events:
+        Cleanup:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+Outputs:
+  Endpoint:
+    Value: !GetAtt ApiUrl.FunctionUrl
+  Owner:
+    Value: !Ref AWS::AccountId
+  Table:
+    Value: !Ref Records

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { providers, isProvider, isProviderKey, isSelection, type Model, type Provider } from "@helper/contracts";
-import { ConnectionError, modelKey, providerRequest, savedModel, saveModel, type DeviceModel } from "./connection.ts";
+import { type Target, ConnectionError, modelKey, providerRequest, savedModel, saveModel, type DeviceModel } from "./connection.ts";
 
 function limits(model: Model) {
   return [
@@ -10,8 +10,8 @@ function limits(model: Model) {
   ].filter(Boolean).join(" · ");
 }
 
-export function ModelSettings({ id, token, onSelection }: Readonly<{
-  id: string; token: string; onSelection: (model?: DeviceModel) => void;
+export function ModelSettings({ target, token, onSelection }: Readonly<{
+  target: Target; token: string; onSelection: (model?: DeviceModel) => void;
 }>) {
   const [active, setActive] = useState<DeviceModel>();
   const [provider, setProvider] = useState<Provider | "">("");
@@ -24,7 +24,7 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
 
   useEffect(() => {
     function restore() {
-      void savedModel(id).then(saved => {
+      void savedModel(target).then(saved => {
         setActive(saved);
         onSelection(saved);
         setProvider(saved?.provider ?? "");
@@ -35,12 +35,12 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
       }).catch(() => setStatus("Не удалось загрузить настройки модели.")).finally(() => setBusy(false));
     }
     function changed(changes: Record<string, chrome.storage.StorageChange>, area: string) {
-      if (area === "local" && modelKey(id) in changes) restore();
+      if (area === "local" && modelKey(target) in changes) restore();
     }
     restore();
     chrome.storage.onChanged.addListener(changed);
     return () => chrome.storage.onChanged.removeListener(changed);
-  }, [id]);
+  }, [target]);
 
   async function load() {
     if (!provider || !isProviderKey(apiKey)) return;
@@ -48,7 +48,7 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
     setModels([]);
     setStatus("");
     try {
-      const result = await providerRequest(id, token, provider, "models", apiKey);
+      const result = await providerRequest(target, token, provider, "models", apiKey);
       setModels(result.models ?? []);
       if (!result.models?.length) setStatus("Введите модель вручную.");
     } catch (error) {
@@ -67,7 +67,7 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
     setBusy(true);
     setStatus("");
     try {
-      const result = await providerRequest(id, token, selection.provider, approve ? "approve" : "check");
+      const result = await providerRequest(target, token, selection.provider, approve ? "approve" : "check");
       if (!result.approved) {
         setConsent(true);
         return;
@@ -80,7 +80,7 @@ export function ModelSettings({ id, token, onSelection }: Readonly<{
         limits = { contextWindow, inputLimit, outputLimit };
       }
       const saved = { ...selection, apiKey, limits };
-      await saveModel(id, saved);
+      await saveModel(target, saved);
       setActive(saved);
       onSelection(saved);
       setConsent(false);

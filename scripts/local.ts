@@ -6,7 +6,7 @@ import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
+import { requestLimit, profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
 import { decisionRoute, chatCollection, chatDetail, letterRoute, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
@@ -38,12 +38,6 @@ function samPath(method: string, url: string) {
   const chatId = encodeURIComponent(route[1]);
   if (method === "POST" && !route[3]) return "/v1/chats/" + chatId + "/turns";
   if (method === "GET" && route[3]) return operationPath(chatId, encodeURIComponent(route[3]));
-}
-
-function requestLimit(path: string) {
-  if (path === previewPath || path === approvePath || path === profilePath) return 2_000_000;
-  if (path === chatCollection) return 200_000;
-  return 16384;
 }
 
 async function forward(request: IncomingMessage, response: ServerResponse, path: string) {

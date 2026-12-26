@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  decisions, supportsSimulation, type Decision, generateNow, chatsPath, endpoint, operationPath, languages, simulatorLanguages, type Language, type LanguageChoices,
+  decisions, supportsSimulation, type Decision, generateNow, chatsPath, operationPath, languages, simulatorLanguages, type Language, type LanguageChoices,
   type Event, type Status, type Turn, type Chat, type ChatSummary, type LearningDecision, type Merge,
 } from "@helper/contracts";
 import { Letter } from "./letter.tsx";
-import { savedModel, verify, withDevice } from "./connection.ts";
+import { type Target, key as deploymentKey, fetchTarget, savedModel, verify, withDevice } from "./connection.ts";
 
-const updateRequired = "Обновите локальный сервер для поддержки сопроводительных писем.";
+
 const failures = {
   invalidKey: "Проверьте API-ключ провайдера.",
   provider: "Ошибка провайдера. Проверьте модель и доступ.",
@@ -31,13 +31,15 @@ interface Draft {
   retry?: boolean;
 }
 
-export function Conversation({ id, token, chat, tab, onActivity, onExpired, simulated }: Readonly<{
-  id: string; token: string; chat: ChatSummary; tab: chrome.tabs.Tab;
+export function Conversation({ target, token, chat, tab, onActivity, onExpired, simulated }: Readonly<{
+  target: Target; token: string; chat: ChatSummary; tab: chrome.tabs.Tab;
   simulated: boolean;
   onActivity: (expires: number) => void; onExpired: () => void;
 }>) {
   const chatId = chat.id;
-  const key = endpoint + "/" + id + "/conversation/" + tab.windowId + "/" + chatId;
+  const server = target.owner ? "сервер AWS" : "локальный сервер";
+  const updateRequired = "Обновите " + server + " для поддержки сопроводительных писем.";
+  const key = deploymentKey(target) + "/conversation/" + tab.windowId + "/" + chatId;
   const [status, setStatus] = useState<Chat | Status>();
   const [edits, setEdits] = useState<Partial<LanguageChoices>>({});
   const [text, setText] = useState("");
@@ -58,13 +60,12 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   async function request(path: string, turn?: Turn | LearningDecision | { text: string; expectedRevision: number }, apiKey?: string) {
     let method = turn ? "POST" : "GET";
     if (path.endsWith("/letter")) method = "PATCH";
-    const response = await fetch(endpoint + path, {
+    const response = await fetchTarget(target, path, {
       method,
       headers: {
-        "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
+        "Content-Type": "application/json", "X-Deployment-Id": target.id, Authorization: "Bearer " + token,
         ...(apiKey && { "X-Provider-Key": apiKey }),
       },
-      credentials: "omit", redirect: "error", cache: "no-store",
       body: turn && JSON.stringify(turn),
       signal: AbortSignal.timeout(27000),
     });
@@ -81,9 +82,9 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   }
 
   async function verifyCapabilities() {
-    const health = await verify(id);
+    const health = await verify(target);
     if (health.capabilities[1] !== "interview") {
-      throw new Error("Обновите локальный сервер для поддержки интервью.");
+      throw new Error("Обновите " + server + " для поддержки интервью.");
     }
     if (status?.vacancy && health.capabilities[2] !== "letter") throw new Error(updateRequired);
   }
@@ -122,7 +123,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       const current = (await chrome.storage.session.get(key))[key] as Draft | undefined;
       if (current?.operationId !== operationId) return;
       if (current.text && (rejected || current.retry)) {
-        await withDevice(id, () => chrome.storage.session.set({ [key]: { text: current.text } }));
+        await withDevice(target, () => chrome.storage.session.set({ [key]: { text: current.text } }));
       } else {
         await chrome.storage.session.remove(key);
       }
@@ -132,7 +133,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   async function readStatus(operationId?: string) {
     const path = operationId ? operationPath(chatId, operationId) : chatsPath + chatId;
     for (let attempt = 0; attempt < 3 && mounted.current; attempt++) {
-      const health = await verify(id);
+      const health = await verify(target);
       const response = await request(path);
       if (response.status !== 404) {
         const saved = await response.json() as Chat | Status;
@@ -198,7 +199,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       }
       if (unsupported) return;
       turn.languages = choices;
-      const selected = await savedModel(id);
+      const selected = await savedModel(target);
       if (selected) {
         turn.selection = { provider: selected.provider, model: selected.model };
         turn.limits = selected.limits;
@@ -210,7 +211,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         const draft = turn.action === "retry"
           ? { text: previous?.text ?? "", operationId: turn.operationId, retry: true }
           : { text: turn.text, operationId: turn.operationId };
-        await withDevice(id, () => chrome.storage.session.set({ [key]: draft }));
+        await withDevice(target, () => chrome.storage.session.set({ [key]: draft }));
         return draft;
       });
       setPartial("");
@@ -294,7 +295,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     setProgress("Обновляем профиль…");
     try {
       await verifyCapabilities();
-      const selected = batch?.selection && !batch.candidates ? await savedModel(id) : undefined;
+      const selected = batch?.selection && !batch.candidates ? await savedModel(target) : undefined;
       if (batch?.selection && !batch.candidates && !selected) {
         setProgress("Выберите модель для повторного анализа ответов.");
         return;
@@ -377,7 +378,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         onChange={event => {
           const value = event.target.value;
           setText(value);
-          void navigator.locks.request(key, () => withDevice(id, () => chrome.storage.session.set({ [key]: { text: value } })));
+          void navigator.locks.request(key, () => withDevice(target, () => chrome.storage.session.set({ [key]: { text: value } })));
         }} />
       <button type="submit" disabled={blocked || !text.trim()}>
         {status?.letter && !decision ? "Изменить письмо" : "Отправить"}
@@ -403,7 +404,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
       status && status.calls > 0 && <small>Вызовов симулятора: {status.calls}</small>}
     {status?.warning && <p role="alert">{status.warning}</p>}
-    {status?.letter && status.vacancy && <Letter id={id} tab={tab} chat={chat} storageKey={key + "/letter"}
+    {status?.letter && status.vacancy && <Letter target={target} tab={tab} chat={chat} storageKey={key + "/letter"}
       saved={status.letter.text} revision={status.revision} busy={busy} onSave={saveLetter} />}
     {learning()}
     {actions()}

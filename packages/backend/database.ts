@@ -3,17 +3,23 @@ import {
   CreateTableCommand, DynamoDBClient, GetItemCommand, PutItemCommand,
   ResourceInUseException, ResourceNotFoundException, ConditionalCheckFailedException,
 } from "@aws-sdk/client-dynamodb";
-import { isDeploymentId } from "@helper/contracts";
+import { isDeploymentId, isOwner } from "@helper/contracts";
 
 const endpoint = "http://dynamodb:8000";
-if (process.env.DYNAMODB_ENDPOINT !== endpoint) throw new Error("Local DynamoDB required");
+export const owner = process.env.HELPER_AWS_OWNER;
+const table = process.env.HELPER_TABLE;
+const local = process.env.DYNAMODB_ENDPOINT === endpoint && !owner && !table;
+const cloud = process.env.DYNAMODB_ENDPOINT === undefined && isOwner(owner) && !!table && !!process.env.AWS_REGION;
+if (!local && !cloud) throw new Error("Explicit deployment configuration required");
 export const db = new DynamoDBClient({
-  endpoint,
-  region: "us-east-1",
-  credentials: { accessKeyId: "local", secretAccessKey: "local" },
+  ...(local && {
+    endpoint,
+    region: "us-east-1",
+    credentials: { accessKeyId: "local", secretAccessKey: "local" },
+  }),
   maxAttempts: 1,
 });
-export const TableName = "Deployment";
+export const TableName = table ?? "Deployment";
 // A Unicode code point occupies at most four UTF-8 bytes. Leave room for keys and metadata.
 export const chunks = (value: object) => JSON.stringify(value).match(/.{1,90000}/gsu)!;
 export const localKey = { name: { S: "local" } };
@@ -30,7 +36,7 @@ export async function deploymentState() {
   try {
     result = await db.send(read);
   } catch (error) {
-    if (!(error instanceof ResourceNotFoundException)) throw error;
+    if (!local || !(error instanceof ResourceNotFoundException)) throw error;
     try {
       await db.send(new CreateTableCommand({
         TableName,
@@ -58,7 +64,7 @@ export async function deploymentState() {
   const pending = result.Item?.purging?.S;
   const id = pending ?? result.Item?.id?.S;
   if (!isDeploymentId(id)) throw new Error("Invalid deployment");
-  return { id, purging: !!pending };
+  return { id, purging: !!pending, cursor: result.Item?.purgeCursor?.S };
 }
 
 export async function deploymentId() {

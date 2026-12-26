@@ -336,7 +336,8 @@ function concurrentWrite(error: unknown) {
   return error instanceof TransactionCanceledException && error.CancellationReasons?.[0]?.Code !== "ConditionalCheckFailed";
 }
 
-async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, profile?: Profile, providerKey?: string) {
+async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation,
+  profile?: Profile, providerKey?: string, publish?: (event: Event) => void) {
   const { turn } = op;
   const initial = chat;
   async function emit(update: Update) {
@@ -358,6 +359,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
       await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
     }
     op.events = next.events;
+    publish?.(event);
   }
 
   const next = structuredClone(chat);
@@ -391,7 +393,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
 }
 
 export async function conversation(session: Session, chatId: string, operationId: string | undefined, body: unknown,
-  attempt: string, providerKey?: string) {
+  attempt: string, providerKey?: string, publish?: (event: Event) => void) {
   const turn = operationId ? undefined : parseTurn(body);
   const id = operationId ?? turn?.operationId;
   if (!id) return { status: 400, data: { error: "invalid" } };
@@ -411,10 +413,11 @@ export async function conversation(session: Session, chatId: string, operationId
   // Only legacy clients can start a chat implicitly. A stale vacancy turn must
   // never recreate a swept chat, even if the original revision was zero.
   if (!data && (turn.expectedRevision !== 0 || isDeploymentId(chatId))) return missing;
-  return acceptTurn(session, chatId, chat, turn, attempt, providerKey);
+  return acceptTurn(session, chatId, chat, turn, attempt, providerKey, publish);
 }
 
-async function acceptTurn(session: Session, chatId: string, chat: Chat, turn: Turn, attempt: string, providerKey?: string) {
+async function acceptTurn(session: Session, chatId: string, chat: Chat, turn: Turn,
+  attempt: string, providerKey?: string, publish?: (event: Event) => void) {
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
   const profile = turn.selection || chat.vacancy ? await readProfile(session) : undefined;
@@ -427,7 +430,8 @@ async function acceptTurn(session: Session, chatId: string, chat: Chat, turn: Tu
   if (!await canStart(chatId, chat, turn, now)) return conflict;
   if (!fitsTurn(chat, turn, profile)) return historyFull;
   const op = await startOperation(session, chatId, chat, turn, attempt, now);
-  return runOperation(session, chatId, chat, op, profile, providerKey);
+  publish?.(op.events[0]);
+  return runOperation(session, chatId, chat, op, profile, providerKey, publish);
 }
 
 async function readOperation(chatId: string, id: string): Promise<Operation> {

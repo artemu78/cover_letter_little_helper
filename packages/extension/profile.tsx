@@ -3,7 +3,7 @@ import {
   profilePath, previewPath, approvePath, exportPath, providers, levels, changedLinks, factLabels,
   type Fact, type Profile, type Preview, type Story, type Proposal,
 } from "@helper/contracts";
-import { ConnectionError, profileRequest, providerRequest, savedModel, withDevice, type DeviceModel } from "./connection.ts";
+import { type Target, scope, ConnectionError, profileRequest, providerRequest, savedModel, withDevice, type DeviceModel } from "./connection.ts";
 import { extract } from "./cv.ts";
 import { storeOriginal } from "./cv-store.ts";
 
@@ -91,13 +91,14 @@ function Editor({ draft, profile, update, busy }: EditorProps) {
 }
 
 interface Props {
-  id: string;
+  target: Target;
   token: string;
   model?: DeviceModel;
   onLoad: (profile: Profile) => void;
 }
 
-export function ProfileSection({ id, token, model, onLoad }: Props) {
+export function ProfileSection({ target, token, model, onLoad }: Props) {
+  const id = scope(target);
   const [profile, setProfile] = useState<Profile>();
   const [draft, setDraft] = useState<Draft>();
   const [cv, setCV] = useState<{ file: File; text: string }>();
@@ -130,40 +131,40 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
 
   async function refresh() {
     await navigator.locks.request("cv/" + id, async () => {
-      const saved = await profileRequest<Profile>(id, token, profilePath);
+      const saved = await profileRequest<Profile>(target, token, profilePath);
       load(saved);
       await storeOriginal(id, saved);
     });
   }
 
-  useEffect(() => { void run(refresh); }, [id, token]);
+  useEffect(() => { void run(refresh); }, [target, token]);
 
   async function preview() {
     if (!cv || !profile || !model) return;
-    const selected = await savedModel(id);
+    const selected = await savedModel(target);
     if (!selected || selected.provider !== model.provider || selected.model !== model.model) {
       throw new ConnectionError("Модель изменилась. Проверьте настройки.");
     }
     const { provider, model: name, apiKey } = selected;
-    if (!(await providerRequest(id, token, provider, "check")).approved) {
+    if (!(await providerRequest(target, token, provider, "check")).approved) {
       throw new ConnectionError("Подтвердите передачу данных провайдеру в настройках модели.");
     }
     setStatus("Анализируем CV…");
-    setDraft(await profileRequest<Preview>(id, token, previewPath,
+    setDraft(await profileRequest<Preview>(target, token, previewPath,
       { version: profile.version, text: cv.text, selection: { provider, model: name } }, apiKey));
   }
 
   async function save() {
     if (!draft) return;
     if (!cv || !("proof" in draft)) {
-      load(await profileRequest<Profile>(id, token, profilePath,
+      load(await profileRequest<Profile>(target, token, profilePath,
         { version: draft.version, facts: draft.facts, stories: draft.stories }));
       setStatus("Профиль сохранён");
       return;
     }
-    await withDevice(id, () => navigator.locks.request("cv/" + id, async () => {
+    await withDevice(target, () => navigator.locks.request("cv/" + id, async () => {
       await storeOriginal(id, { file: cv.file, cvId: draft.cvId, version: draft.version });
-      const saved = await profileRequest<Profile>(id, token, approvePath, { ...draft, approved: true });
+      const saved = await profileRequest<Profile>(target, token, approvePath, { ...draft, approved: true });
       load(saved);
       setStatus("Профиль сохранён");
       try {
@@ -175,7 +176,7 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
   }
 
   async function download() {
-    const { markdown } = await profileRequest<{ markdown: string }>(id, token, exportPath);
+    const { markdown } = await profileRequest<{ markdown: string }>(target, token, exportPath);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
     link.download = "experience-profile.md";
@@ -196,7 +197,7 @@ export function ProfileSection({ id, token, model, onLoad }: Props) {
       {profile.version > 0 && <div className="profile-actions">
         <small>Версия {profile.version} · {profile.facts.length} фактов</small>
         <button type="button" disabled={busy} onClick={() => void run(async () => {
-          const current = await profileRequest<Profile>(id, token, profilePath);
+          const current = await profileRequest<Profile>(target, token, profilePath);
           setProfile(current);
           onLoad(current);
           setDraft(current);
