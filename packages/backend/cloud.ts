@@ -30,19 +30,20 @@ export async function serve(event: FunctionRequest, open: (metadata: Metadata) =
   const path = event.rawPath;
   const body = event.isBase64Encoded && event.body ? Buffer.from(event.body, "base64").toString() : event.body;
   if (body && Buffer.byteLength(body) > requestLimit(path)) {
-    const response = open({ statusCode: 413, headers: { "Cache-Control": "no-store" } });
+    const response = open({ statusCode: 413, headers: { "Cache-Control": "no-store", "Content-Type": "application/json" } });
+    response.write(JSON.stringify({ error: "tooLarge" }));
     response.end();
     await finished(response, { cleanup: true });
     return;
   }
   let stream: Writable | undefined;
   let disconnected = false;
-  function publish(item: Event) {
+  function publish(item: Event, statusCode = 200) {
     // Delivery is best effort. A broken response must never interrupt the durable operation.
     if (disconnected) return;
     try {
       if (!stream) {
-        stream = open({ statusCode: 200, headers: {
+        stream = open({ statusCode, headers: {
           "Content-Type": "application/x-ndjson", "Cache-Control": "no-store",
         } });
         stream.on("error", () => { disconnected = true; });
@@ -60,15 +61,14 @@ export async function serve(event: FunctionRequest, open: (metadata: Metadata) =
   });
   if (!stream && method === "POST" && chatRoute.test(path) && result.statusCode < 300) {
     // A replay returns the persisted events without running the graph again.
-    for (const item of JSON.parse(result.body) as Event[]) publish(item);
+    for (const item of JSON.parse(result.body) as Event[]) publish(item, result.statusCode);
   }
   if (disconnected || stream?.destroyed) return;
   if (!stream) {
     stream = open({ statusCode: result.statusCode, headers: result.headers });
-    stream.end(result.body);
-  } else {
-    stream.end();
+    stream.write(result.body);
   }
+  stream.end();
   await finished(stream, { cleanup: true });
 }
 

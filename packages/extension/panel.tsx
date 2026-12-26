@@ -8,24 +8,37 @@ import { endpoint, isDeploymentId, isOwner, isAwsEndpoint } from "@helper/contra
 import { warningTitle, warningText } from "../contracts/aws-warning.ts";
 import { type Target, selectTarget, clearDeployment, ConnectionError, DeletedDeployment, deleteApplicant, key, pair, preferences, savedTarget, verify, type Draft, type DeviceModel } from "./connection.ts";
 
-function CloudSetup({ activate, cancel, busy }: Readonly<{
-  activate: (target: Target) => void; cancel: () => void; busy: boolean;
+function field(values: FormData, name: string) {
+  const value = values.get(name);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function CloudSetup({ activate, forget, cancel, busy }: Readonly<{
+  activate: (target: Target) => void; forget: (target: Target) => void; cancel: () => void; busy: boolean;
 }>) {
   const [candidate, setCandidate] = useState<Target>();
+  const [removing, setRemoving] = useState(false);
   const [error, setError] = useState("");
   return <section>
     {candidate ? <>
       <p>Аккаунт владельца AWS {candidate.owner}</p>
       <code>{candidate.origin}</code>
       <code>{candidate.id}</code>
-      <p><strong>{warningTitle}</strong> {warningText}</p>
-      <button type="button" disabled={busy} onClick={() => activate(candidate)}>Понимаю, подключиться к AWS</button>
+      {removing ? <>
+        <p>Удалить с этого устройства оригиналы CV, черновики, ключи провайдера и токен этого развёртывания?
+          Данные на сервере и ресурсы AWS сохранятся. Для отзыва устройства используйте команду владельца.</p>
+        <button type="button" disabled={busy} onClick={() => forget(candidate)}>Подтвердить очистку устройства</button>
+      </> : <>
+        <p><strong>{warningTitle}</strong> {warningText}</p>
+        <button type="button" disabled={busy} onClick={() => activate(candidate)}>Понимаю, подключиться к AWS</button>
+        <button type="button" disabled={busy} onClick={() => setRemoving(true)}>Удалить только с этого устройства</button>
+      </>}
     </> : <form onSubmit={event => {
       event.preventDefault();
       const values = new FormData(event.currentTarget);
-      const owner = String(values.get("owner")).trim();
-      const origin = String(values.get("origin")).trim().replace(/\/$/, "");
-      const id = String(values.get("id")).trim();
+      const owner = field(values, "owner");
+      const origin = field(values, "origin").replace(/\/$/, "");
+      const id = field(values, "id");
       if (!isOwner(owner) || !isAwsEndpoint(origin) || !isDeploymentId(id)) {
         setError("Скопируйте номер аккаунта, HTTPS-адрес Lambda и идентификатор из команды сопряжения.");
         return;
@@ -44,6 +57,25 @@ function CloudSetup({ activate, cancel, busy }: Readonly<{
 
 const localNotice = "Требуется запущенный локальный сервер. Эмуляция не использует облачные ресурсы AWS. Запросы к ИИ могут быть платными.";
 
+function Workspace({ target, token }: Readonly<{ target: Target; token: string }>) {
+  const [model, setModel] = useState<DeviceModel>();
+  const [profile, setProfile] = useState<Profile>();
+  return <>
+    <ModelSettings target={target} token={token} onSelection={setModel} />
+    <ProfileSection target={target} token={token} model={model} onLoad={setProfile} />
+    {model && !profile?.version && <p>Одобрите профиль опыта, чтобы начать интервью.</p>}
+    <Navigation target={target} token={token} ready={!model || !!profile?.version} simulated={!model} />
+  </>;
+}
+
+async function verifyConnection(target: Target, switching: boolean) {
+  if (switching && target.owner) {
+    const granted = await chrome.permissions.request({ origins: [target.origin + "/*"] });
+    if (!granted) throw new ConnectionError("Разрешите доступ к адресу сервера AWS в Chrome.");
+  }
+  await verify(target);
+}
+
 function Panel() {
   const [active, setActive] = useState<Target>();
   const [setup, setSetup] = useState<"local" | "aws">();
@@ -53,8 +85,6 @@ function Panel() {
   const [verified, setVerified] = useState(false);
   const [draft, setDraft] = useState<Draft>();
   const [code, setCode] = useState("");
-  const [model, setModel] = useState<DeviceModel>();
-  const [profile, setProfile] = useState<Profile>();
   const [confirming, setConfirming] = useState(false);
   const connection = useRef(0);
 
@@ -64,8 +94,6 @@ function Panel() {
     setCode("");
     setVerified(false);
     setDraft(undefined);
-    setModel(undefined);
-    setProfile(undefined);
     setConfirming(false);
     setSetup(undefined);
   }
@@ -77,13 +105,17 @@ function Panel() {
     setStatus("Данные удалены.");
   }
 
-  async function confirmLocalDeletion(target: Target) {
+  async function clearDevice(target: Target, offline = false) {
+    setChecking(true);
     try {
       await clearDeployment(target);
       if (active && key(active) === key(target)) cleared();
-      else setStatus("Данные удалены.");
+      setSetup(undefined);
+      setStatus(offline ? "Данные удалены с этого устройства." : "Данные удалены.");
     } catch {
-      setStatus("Не удалось очистить данные устройства. Проверьте подключение ещё раз.");
+      setStatus("Не удалось очистить данные устройства. Повторите попытку.");
+    } finally {
+      setChecking(false);
     }
   }
 
@@ -94,7 +126,7 @@ function Panel() {
       await deleteApplicant(active, draft.token);
       cleared();
     } catch (error) {
-      if (error instanceof DeletedDeployment) await confirmLocalDeletion(active);
+      if (error instanceof DeletedDeployment) await clearDevice(active);
       else setStatus("Удаление не подтверждено. Проверьте подключение.");
     } finally {
       setChecking(false);
@@ -113,11 +145,7 @@ function Panel() {
     setStatus("Проверяем подключение…");
     if (action !== "switch") setVerified(false);
     try {
-      if (action === "switch" && target.owner) {
-        const granted = await chrome.permissions.request({ origins: [target.origin + "/*"] });
-        if (!granted) throw new ConnectionError("Разрешите доступ к адресу сервера AWS в Chrome.");
-      }
-      await verify(target);
+      await verifyConnection(target, action === "switch");
       if (connection.current !== attempt) return;
       if (action === "switch") {
         await selectTarget(target);
@@ -136,7 +164,7 @@ function Panel() {
       connected(result, action === "save");
     } catch (error) {
       if (connection.current !== attempt) return;
-      if (error instanceof DeletedDeployment) return await confirmLocalDeletion(target);
+      if (error instanceof DeletedDeployment) return await clearDevice(target);
 
       setStatus(error instanceof ConnectionError ? error.message :
         "Сервер недоступен. Проверьте запуск и доверие к сертификату.");
@@ -179,7 +207,7 @@ function Panel() {
       void connect(active, "check");
       return;
     }
-    const entered = String(new FormData(event.currentTarget).get("deployment")).trim();
+    const entered = field(new FormData(event.currentTarget), "deployment");
     if (!isDeploymentId(entered)) {
       setStatus("Скопируйте идентификатор из терминала, где запущен сервер.");
       return;
@@ -210,7 +238,7 @@ function Panel() {
     {active?.owner && !setup && <button type="button" disabled={checking} onClick={() => setSetup("local")}>
       Локальная эмуляция AWS
     </button>}
-    {setup === "aws" && <CloudSetup busy={checking} cancel={cancelSetup}
+    {setup === "aws" && <CloudSetup busy={checking} cancel={cancelSetup} forget={target => void clearDevice(target, true)}
       activate={target => void connect(target, "switch")} />}
     {setup === "local" && <section>
       <p>{localNotice}</p>
@@ -256,10 +284,7 @@ function Panel() {
       </form>}
 
       {active && verified && draft && <>
-        <ModelSettings key={key(active)} target={active} token={draft.token} onSelection={setModel} />
-        <ProfileSection key={key(active)} target={active} token={draft.token} model={model} onLoad={setProfile} />
-        {model && !profile?.version && <p>Одобрите профиль опыта, чтобы начать интервью.</p>}
-        <Navigation key={key(active)} target={active} token={draft.token} ready={!model || !!profile?.version} simulated={!model} />
+        <Workspace key={key(active)} target={active} token={draft.token} />
         {confirming ? <section>
           <p>Удалить CV, профиль опыта, инструкции, согласия и все чаты из этого развёртывания? Все устройства потеряют доступ. На этом устройстве будут удалены локальные копии и ключи. Другие устройства очистят копии после подтверждения при подключении.</p>
           <p>Сохранятся скачанные файлы экспорта, данные у провайдеров, другие развёртывания и ресурсы AWS.</p>

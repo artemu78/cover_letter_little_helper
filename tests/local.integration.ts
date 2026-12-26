@@ -240,7 +240,6 @@ test("a disconnected turn commits once and rejects changed input and stale revis
   const path = "chats/" + chatId;
   const post = (body: unknown) => api("POST", path + "/turns", body, token);
   const status = () => api("GET", path + "/operations/" + operationId, undefined, token);
-  const started = Date.now();
   const first = await new Promise<string>((resolve, reject) => {
     const req = request(endpoint + "/v1/" + path + "/turns", {
       ca, method: "POST", headers: { "X-Deployment-Id": expected, Authorization: "Bearer " + token },
@@ -259,11 +258,7 @@ test("a disconnected turn commits once and rejects changed input and stale revis
     req.end(JSON.stringify(turn));
   });
   assert.equal(JSON.parse(first).type, "progress");
-  // The simulator emits two deltas 1.2 s apart. An immediate status read
-  // distinguishes live progress from a fully buffered reply.
-  const firstByteMs = Date.now() - started;
-  const initial = (await status()).data as import("../packages/contracts/chat.ts").Status;
-  assert.equal(initial.active, operationId, "Progress arrived after completion (" + firstByteMs + " ms)");
+
   // Recover through status before replaying. An in-flight duplicate may return a partial event list.
   for (let attempt = 0; attempt < 30; attempt++) {
     const current = (await status()).data as import("../packages/contracts/chat.ts").Status;

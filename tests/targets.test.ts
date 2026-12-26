@@ -165,7 +165,7 @@ test("an AWS recheck verifies the active target and a retired target clears only
   await preview();
   await accept();
   await page.getByText("Данные удалены.").waitFor();
-  await button("Отмена").click();
+  await instructions.waitFor();
   assert.equal(await instructions.inputValue(), "Локально");
   const stored = await page.evaluate(() => chrome.storage.local.get(null));
   assert.ok(!(cloud + "/" + id in stored));
@@ -185,4 +185,61 @@ test("local history pruning preserves pasted cloud chats with the same deploymen
   await page.waitForFunction(async key => !(key in await chrome.storage.session.get(key)), localKey);
   const stored = await page.evaluate(() => chrome.storage.session.get(null));
   assert.deepEqual(stored[cloudKey], { id: "expired" });
+});
+
+test("an offline device can explicitly forget a retired AWS target without touching local data", async t => {
+  const { page, button, preview, instructions, requests, stop } = await setup(t);
+  await preview();
+  await button("Понимаю, подключиться к AWS").click();
+  await page.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await button("Подключить устройство").click();
+  await instructions.waitFor();
+  await button("Локальная эмуляция AWS").click();
+  await page.getByLabel("Идентификатор развёртывания").fill(id);
+  await button("Проверить подключение").click();
+  await instructions.waitFor();
+  stop();
+  const before = requests.filter(origin => origin === cloud).length;
+  await preview();
+  await button("Удалить только с этого устройства").click();
+  await button("Отмена").click();
+  const stored = () => page.evaluate(() => chrome.storage.local.get(null));
+  assert.ok(cloud + "/" + id in await stored());
+  await preview();
+  await button("Удалить только с этого устройства").click();
+  await button("Подтвердить очистку устройства").click();
+  await page.getByText("Данные удалены с этого устройства.").waitFor();
+  assert.equal(await instructions.inputValue(), "Локально");
+  const data = await stored();
+  assert.ok(!(cloud + "/" + id in data));
+  assert.ok(endpoint + "/" + id in data);
+  assert.equal(requests.filter(origin => origin === cloud).length, before);
+});
+
+test("a late model save on the local target cannot disable the AWS simulator", async t => {
+  const { page, button, preview } = await setup(t);
+  const started = deferred();
+  const release = deferred();
+  t.after(() => release.resolve());
+  await page.route(endpoint + "/v1/providers/openai/consent", async route => {
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ json: { approved: true } });
+  });
+  await page.getByLabel("Провайдер").selectOption("openai");
+  await page.getByLabel("API-ключ").fill("test-key");
+  await page.getByLabel("Модель", { exact: true }).fill("local-model");
+  await button("Сохранить модель").click();
+  await started.promise;
+  await preview();
+  await button("Понимаю, подключиться к AWS").click();
+  await page.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await button("Подключить устройство").click();
+  await page.getByText("Симулятор", { exact: true }).waitFor();
+  release.resolve();
+  await page.waitForFunction(async key => key in await chrome.storage.local.get(key), endpoint + "/" + id + "/model");
+  await page.getByLabel("Описание вакансии").fill("Тест");
+  await button("Создать чат").click();
+  await page.getByLabel("Сообщение").waitFor();
+  assert.equal(await page.getByText("Одобрите профиль опыта, чтобы начать интервью.").count(), 0);
 });

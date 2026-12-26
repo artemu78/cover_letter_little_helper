@@ -58,7 +58,8 @@ async function deploy() {
   const build = ".aws-sam/personal";
   const packaged = build + "/packaged.yaml";
   const location = aws("s3api", "get-bucket-location", "--bucket", bucket!, "--expected-bucket-owner", account!).LocationConstraint;
-  if ((location ?? "us-east-1") !== region) throw new Error("Проверьте регион S3.");
+  const bucketRegion = location === "EU" ? "eu-west-1" : (location ?? "us-east-1");
+  if (bucketRegion !== region) throw new Error("Проверьте регион S3.");
   run("sam", ["package", "--template-file", build + "/template.yaml", "--s3-bucket", bucket!,
     "--s3-prefix", stack!, "--output-template-file", packaged]);
   const name = "helper-" + randomUUID();
@@ -90,8 +91,8 @@ async function main() {
     run("npm", ["test"]);
     run("sam", ["build", "--template-file", "infra/aws.yaml", "--build-dir", ".aws-sam/personal"]);
   }
-  console.log("Профиль", profile, "Аккаунт", account, "Регион", region, "Стек", stack);
   if (deploying) {
+    console.log("Профиль", profile, "Аккаунт", account, "Регион", region, "Стек", stack);
     console.log("S3", bucket, "Префикс", stack);
     console.log(readFileSync(".aws-sam/personal/template.yaml", "utf8"));
     if (!await approve("Проверить аккаунт, загрузить сборку в S3 и подготовить набор изменений?")) return;

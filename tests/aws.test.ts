@@ -40,31 +40,46 @@ test("the Function URL streams committed events and recovers after a disconnect"
   });
   const { serve } = await import("../packages/backend/cloud.ts");
   const headers = { "x-deployment-id": deploymentId, authorization: "Bearer " + token };
-  async function invoke(path: string, body?: string, disconnect = false) {
+  async function invoke(path: string, body?: string, disconnect = false, expectedStatus = 200) {
     let output = "";
     let status = 0;
     const response = new Writable({ write(chunk, _, callback) {
       output += chunk.toString();
-      if (disconnect) response.destroy();
+      if (disconnect) {
+        response.destroy();
+        progress();
+      }
       callback();
     } });
     await serve({
       requestContext: { http: { method: body ? "POST" : "GET" } },
       rawPath: path, headers, body,
     }, metadata => {
-      status = metadata.statusCode;
+      // Lambda sends the status and headers on the first write, before end().
+      const write = response.write.bind(response);
+      response.write = (chunk: string) => {
+        status = metadata.statusCode;
+        return write(chunk);
+      };
       return response;
     });
-    assert.equal(status, 200);
+    assert.equal(status, expectedStatus);
     return output;
   }
   const health = JSON.parse(await invoke("/health"));
   assert.deepEqual(health, { version: 1, mode: "aws", owner, deploymentId, capabilities: ["health", "interview", "letter"] });
+  await invoke("/v1/pair", "x".repeat(16385), false, 413);
+  await invoke("/v1/pair", "{}", false, 401);
   const operationId = crypto.randomUUID();
   const turn = JSON.stringify({ action: "answer", text: "Опыт", expectedRevision: 0, operationId });
   const path = "/v1/chats/legacy";
-  const first = await invoke(path + "/turns", turn, true);
-  assert.equal(JSON.parse(first).type, "progress");
+  let progress!: () => void;
+  const delivered = new Promise<void>(resolve => { progress = resolve; });
+  const first = invoke(path + "/turns", turn, true);
+  await delivered;
+  const pending = await invoke(path + "/turns", turn, false, 202);
+  assert.equal(JSON.parse(pending).type, "progress");
+  assert.equal(JSON.parse(await first).type, "progress");
   const status = JSON.parse(await invoke(path + "/operations/" + operationId));
   assert.equal(status.calls, 1);
   assert.equal(status.events.at(-1).type, "done");

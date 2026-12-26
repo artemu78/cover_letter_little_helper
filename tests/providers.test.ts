@@ -1555,6 +1555,28 @@ test("A restart completes an interrupted purge before exposing a deletion receip
   assert.equal(JSON.parse((await health()).body).deleted, true);
 });
 
+test("An interrupted multi-page purge resumes from its last committed page", async t => {
+  services(t);
+  const send = DynamoDBClient.prototype.send;
+  const visited: string[] = [];
+  t.mock.method(DynamoDBClient.prototype, "send", async function (this: DynamoDBClient, command: unknown) {
+    if (command instanceof ScanCommand) {
+      const cursor = command.input.ExclusiveStartKey?.name.S ?? "start";
+      visited.push(cursor);
+      if (visited.length === 2) throw new Error("Interrupted after first page");
+      if (cursor === "start") return { Items: [], LastEvaluatedKey: { name: { S: "local" } } };
+    }
+    return Reflect.apply(send, this, [command]);
+  });
+  const result = await handler({ httpMethod: "DELETE", path: "/v1/applicant", headers,
+    body: JSON.stringify({ confirm: true, deploymentId }) });
+  assert.equal(result.statusCode, 503);
+  await maintain();
+  assert.deepEqual(visited, ["start", "local", "local"]);
+  const health = await handler({ httpMethod: "GET", path: "/health", headers });
+  assert.equal(JSON.parse(health.body).deleted, true);
+});
+
 test("A sweep rechecks the deadline and revision after another device extends the chat", async t => {
   const clock = t.mock.method(Date, "now", () => 1700000000000);
   let extend: (() => Promise<void>) | undefined;

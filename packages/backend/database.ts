@@ -64,7 +64,7 @@ export async function deploymentState() {
   const pending = result.Item?.purging?.S;
   const id = pending ?? result.Item?.id?.S;
   if (!isDeploymentId(id)) throw new Error("Invalid deployment");
-  return { id, purging: !!pending };
+  return { id, purging: !!pending, cursor: result.Item?.purgeCursor?.S };
 }
 
 export async function deploymentId() {

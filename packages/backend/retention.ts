@@ -18,15 +18,19 @@ function batches(names: string[]) {
   return groups;
 }
 
+function scan(cursor?: RecordItem, limit?: number) {
+  return db.send(new ScanCommand({
+    TableName, ConsistentRead: true, ExclusiveStartKey: cursor, Limit: limit,
+    ProjectionExpression: "#name, deploymentId, expires, revision",
+    ExpressionAttributeNames: { "#name": "name" },
+  }));
+}
+
 async function records() {
   const items: RecordItem[] = [];
   let cursor: RecordItem | undefined;
   do {
-    const page = await db.send(new ScanCommand({
-      TableName, ConsistentRead: true, ExclusiveStartKey: cursor,
-      ProjectionExpression: "#name, deploymentId, expires, revision",
-      ExpressionAttributeNames: { "#name": "name" },
-    }));
+    const page = await scan(cursor);
     items.push(...page.Items ?? []);
     cursor = page.LastEvaluatedKey;
   } while (cursor);
@@ -77,7 +81,7 @@ async function sweep() {
 
 export async function maintain() {
   const state = await deploymentState();
-  if (state.purging) await purge(state.id);
+  if (state.purging) await purge(state.id, state.cursor);
   else await sweep();
 }
 
@@ -88,30 +92,39 @@ export async function deleted(id: string) {
 
 function owned(item: RecordItem, id: string) {
   const name = item.name.S!;
-  // The local table holds one deployment. Chat and operation IDs are table-local.
+  // Each table holds one deployment. Chat and operation IDs are table-local.
   return /^(?:chat|chat-part|operation)#/.test(name) ||
     (name.startsWith("device#") && item.deploymentId?.S === id) ||
     name === "applicant#" + id || name === "profile#" + id ||
     name.startsWith("profile#" + id + "#") || name.startsWith("consent#" + id + "#");
 }
 
-async function purge(id: string) {
-  const condition = {
-    TableName, Key: localKey, ConditionExpression: "purging = :id AND attribute_not_exists(id)",
-    ExpressionAttributeValues: { ":id": { S: id } },
-  };
-  const names = (await records()).filter(item => owned(item, id)).map(item => item.name.S!);
-  for (const group of batches(names)) {
-    await db.send(new TransactWriteItemsCommand({
-      TransactItems: [{ ConditionCheck: condition }, ...group.map(remove)],
-    }));
-  }
-  // The receipt contains only the retired deployment ID, never device credentials.
-  const writes: TransactWriteItem[] = [
-    { Put: { ...condition, Item: { ...localKey, id: { S: randomUUID() } } } },
-    { Put: { TableName, Item: { ...key("deleted#" + id), deleted: { BOOL: true } } } },
-  ];
-  await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
+async function purge(id: string, cursor?: string) {
+  // A page and its checkpoint commit together. A timed-out invocation can
+  // resume at the next page, even if the previous page contained no owned rows.
+  do {
+    const page = await scan(cursor ? key(cursor) : undefined, 8);
+    const next = page.LastEvaluatedKey?.name.S;
+    const condition = {
+      TableName,
+      ConditionExpression: "purging = :id AND attribute_not_exists(id) AND " +
+        (cursor ? "purgeCursor = :cursor" : "attribute_not_exists(purgeCursor)"),
+      ExpressionAttributeValues: { ":id": { S: id }, ...(cursor && { ":cursor": { S: cursor } }) },
+    };
+    const writes: TransactWriteItem[] = (page.Items ?? [])
+      .filter(item => owned(item, id)).map(item => remove(item.name.S!));
+    if (next) {
+      writes.push({ Put: { ...condition, Item: { ...localKey, purging: { S: id }, purgeCursor: { S: next } } } });
+    } else {
+      // Only a completed purge may publish the receipt and enable new writes.
+      writes.push(
+        { Put: { ...condition, Item: { ...localKey, id: { S: randomUUID() } } } },
+        { Put: { TableName, Item: { ...key("deleted#" + id), deleted: { BOOL: true } } } },
+      );
+    }
+    await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
+    cursor = next;
+  } while (cursor);
 }
 
 export async function erase(session: Session) {
