@@ -58,19 +58,22 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   const panelTab = tab.url?.startsWith(chrome.runtime.getURL(""));
   const pasted = "pasted/" + tab.id + "/" + id;
 
-  async function prune(live: ChatSummary[]) {
+  async function prune(live: ChatSummary[], session: Record<string, unknown>, previousLast: unknown) {
     const active = new Set(live.map(item => item.id));
     const prefix = deploymentKey(id) + "/conversation/";
-    const session = await chrome.storage.session.get(null);
     const expired = Object.keys(session).filter(name => {
       if (name.startsWith(prefix)) return !active.has(name.slice(prefix.length).split("/")[1]);
       if (!name.startsWith("pasted/") || !name.endsWith("/" + id)) return false;
       const previous = session[name] as { id: string } | undefined;
       return !previous || !active.has(previous.id);
     });
-    await chrome.storage.session.remove(expired);
-    const current = (await chrome.storage.local.get(last))[last];
-    if (typeof current === "string" && !active.has(current)) await chrome.storage.local.remove(last);
+    await withDevice(id, async () => {
+      const current = await chrome.storage.session.get(expired);
+      const unchanged = expired.filter(name => JSON.stringify(current[name]) === JSON.stringify(session[name]));
+      await chrome.storage.session.remove(unchanged);
+      if (typeof previousLast === "string" && !active.has(previousLast) &&
+          (await chrome.storage.local.get(last))[last] === previousLast) await chrome.storage.local.remove(last);
+    });
   }
 
   useEffect(() => {
@@ -111,8 +114,9 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   }
 
   async function load() {
+    const [session, local] = await Promise.all([chrome.storage.session.get(null), chrome.storage.local.get(last)]);
     const list = await profileRequest<ChatSummary[]>(id, token, chatCollection);
-    await prune(list);
+    await prune(list, session, local[last]);
     setHistory(list);
     return list;
   }

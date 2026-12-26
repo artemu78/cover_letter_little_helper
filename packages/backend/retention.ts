@@ -54,6 +54,7 @@ async function expire(head: RecordItem, children: string[]) {
 }
 
 async function sweep() {
+  const cutoff = Date.now();
   const items = await records();
   const children = new Map<string, string[]>();
   for (const item of items) {
@@ -66,7 +67,7 @@ async function sweep() {
   }
   for (const head of items) {
     const name = head.name.S!;
-    if (name.startsWith("chat#") && Number(head.expires?.N) <= Date.now()) {
+    if (name.startsWith("chat#") && Number(head.expires?.N) <= cutoff) {
       await expire(head, children.get(name.slice(5)) ?? []);
     }
   }

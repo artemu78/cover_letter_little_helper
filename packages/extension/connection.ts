@@ -4,7 +4,7 @@ import {
   isProviderKey, isLimits, isSelection, profilePath, previewPath, approvePath,
 } from "@helper/contracts";
 
-import { storeOriginal } from "./cv-store.ts";
+import { clearOriginals } from "./cv-store.ts";
 
 const storage = chrome.storage.local;
 export const key = (id: string) => endpoint + "/" + id;
@@ -69,7 +69,7 @@ export class DeletedDeployment extends ConnectionError {}
 
 export async function clearDeployment(id: string) {
   await navigator.locks.request(key(id), async () => {
-    await navigator.locks.request("cv/" + id, () => storeOriginal(id));
+    await navigator.locks.request("cv/" + id, () => clearOriginals(id));
     const session = await chrome.storage.session.get(null);
     const prefix = key(id) + "/conversation/";
     const drafts = Object.keys(session).filter(name => name.startsWith(prefix) ||

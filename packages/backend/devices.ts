@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { GetItemCommand, TransactionCanceledException, TransactWriteItemsCommand, TransactGetItemsCommand, type Update } from "@aws-sdk/client-dynamodb";
 import { isCredential } from "@helper/contracts";
-import { activeDeployment, db, TableName } from "./database.ts";
+import { activeDeployment, db, localKey, TableName } from "./database.ts";
 
 const secret = () => randomBytes(32).toString("hex");
 const verifier = (value: string) => ({ S: createHash("sha256").update(value).digest("hex") });
@@ -75,7 +75,7 @@ export async function authorize(deploymentId: string, authorization: string | un
   const device = { TableName, Key: deviceKey(token.slice(0, 32)) };
   const applicant = { TableName, Key: { name: { S: "applicant#" + deploymentId } } };
   const result = await db.send(new TransactGetItemsCommand({
-    TransactItems: [{ Get: device }, { Get: applicant }, { Get: { TableName, Key: activeDeployment(deploymentId).Key } }],
+    TransactItems: [{ Get: device }, { Get: applicant }, { Get: { TableName, Key: localKey } }],
   }));
   const local = result.Responses?.[2]?.Item;
   if (local?.id.S !== deploymentId || local.purging?.BOOL) return;
@@ -97,6 +97,10 @@ export async function authorize(deploymentId: string, authorization: string | un
       },
     },
   };
+}
+
+export function writeChecks(session: NonNullable<Awaited<ReturnType<typeof authorize>>>) {
+  return [{ ConditionCheck: session.access }, { ConditionCheck: session.guard }];
 }
 
 // Existing devices acquire a server-only key on their first preview.

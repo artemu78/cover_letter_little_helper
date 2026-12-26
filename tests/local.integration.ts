@@ -197,7 +197,7 @@ test("a disconnected turn commits once and rejects changed input and stale revis
   const device = owner("pair", "Conversation");
   t.after(() => owner("revoke", device.deviceId));
   const { token } = (await api("POST", "pair", { code: device.code })).data as { token: string };
-  const chatId = crypto.randomUUID();
+  const chatId = "legacy-" + crypto.randomUUID();
   const operationId = crypto.randomUUID();
   const turn = { operationId, expectedRevision: 0, action: "answer", text: "Вёл команду" };
   const path = "chats/" + chatId;
@@ -277,7 +277,7 @@ test("an interrupted turn requires an explicit retry and preserves the applicant
   t.after(() => owner("revoke", device.deviceId));
   const pair = async (code: string) => (await api("POST", "pair", { code })).data as { token: string };
   const { token } = await pair(device.code);
-  const chatId = crypto.randomUUID();
+  const chatId = "legacy-" + crypto.randomUUID();
   const operationId = crypto.randomUUID();
   const path = "chats/" + chatId;
   const turn = { operationId, expectedRevision: 0, action: "answer", text: "Стаж 5 лет" };

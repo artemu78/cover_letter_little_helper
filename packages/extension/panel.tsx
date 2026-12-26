@@ -95,7 +95,10 @@ function Panel() {
     if (!id) return;
     function changed(changes: Record<string, chrome.storage.StorageChange>, area: string) {
       const credential = changes[key(id.trim())];
-      if (area === "local" && credential && credential.newValue === undefined) cleared();
+      if (area === "local" && credential && credential.newValue === undefined) {
+        cleared();
+        setStatus("Подключите устройство заново.");
+      }
     }
     chrome.storage.onChanged.addListener(changed);
     return () => chrome.storage.onChanged.removeListener(changed);

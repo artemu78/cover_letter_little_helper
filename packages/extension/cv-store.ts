@@ -24,7 +24,21 @@ function reconcile(store: IDBObjectStore, id: string, saved: Profile) {
   };
 }
 
-export async function storeOriginal(id: string, entry?: PendingCV | Profile) {
+export function storeOriginal(id: string, entry: PendingCV | Profile) {
+  return editOriginals(store => {
+    if ("file" in entry) store.put(entry, id + "/pending/" + entry.cvId);
+    else reconcile(store, id, entry);
+  });
+}
+
+export function clearOriginals(id: string) {
+  return editOriginals(store => {
+    store.delete(id);
+    store.delete(IDBKeyRange.bound(id + "/", id + "/\uffff"));
+  });
+}
+
+async function editOriginals(edit: (store: IDBObjectStore) => void) {
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open("cv", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("originals");
@@ -34,15 +48,7 @@ export async function storeOriginal(id: string, entry?: PendingCV | Profile) {
   try {
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction("originals", "readwrite");
-      const store = transaction.objectStore("originals");
-      if (!entry) {
-        store.delete(id);
-        store.delete(IDBKeyRange.bound(id + "/", id + "/\uffff"));
-      } else if ("file" in entry) {
-        store.put(entry, id + "/pending/" + entry.cvId);
-      } else {
-        reconcile(store, id, entry);
-      }
+      edit(transaction.objectStore("originals"));
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error ?? new Error("CV storage transaction aborted"));
     });

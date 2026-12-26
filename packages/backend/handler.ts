@@ -1,6 +1,6 @@
 import { db, deploymentState } from "./database.ts";
 import { deleted, erase, maintain } from "./retention.ts";
-import { authorize, redeem } from "./devices.ts";
+import { authorize, redeem, writeChecks } from "./devices.ts";
 import { conversation, decide, editLetter, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
 import { decisionRoute, letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isDeploymentId, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
@@ -27,7 +27,7 @@ async function updatePreferences(session: NonNullable<Awaited<ReturnType<typeof 
   // Rotation or revocation between the read and commit must invalidate the entire write.
   await db.send(new TransactWriteItemsCommand({
     TransactItems: [
-      { ConditionCheck: session.access }, { ConditionCheck: session.guard },
+      ...writeChecks(session),
       { Update: {
         ...session.applicant,
         ConditionExpression: version === 0 ? "attribute_not_exists(revision)" : "revision = :version",
@@ -94,7 +94,7 @@ async function dispatch(event: Request, id: string, authorization: string | unde
         return reply(400, { error: "invalid" });
       }
       await db.send(new TransactWriteItemsCommand({ TransactItems: [
-        { ConditionCheck: session.access }, { ConditionCheck: session.guard },
+        ...writeChecks(session),
         { Put: { TableName: session.access.TableName, Item: {
           ...consentKey(session, provider), approved: { BOOL: true },
         } } },

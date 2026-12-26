@@ -3,7 +3,7 @@ import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
 import { legacyPrompt } from "./interview.ts";
 import {
-  decisions, letterLimit, validText, validId, languages, supportsSimulation, isVacancy, isLimits, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  decisions, letterLimit, validText, validId, languages, supportsSimulation, isVacancy, isDeploymentId, isLimits, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
   type Chat, type Event, type Message, type Turn, type Profile, type Merge, type LearningDecision,
 } from "@helper/contracts";
 import { summarize } from "./context.ts";
@@ -13,7 +13,7 @@ import { profileWrites, readProfile } from "./profile-store.ts";
 import { extract, markMerge, merge } from "./learning.ts";
 import { complete, ProviderFailure, providerTimeout } from "./providers.ts";
 import { chunks, db, TableName } from "./database.ts";
-import type { authorize } from "./devices.ts";
+import { writeChecks, type authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
 type Update = Omit<Event, "chatId" | "operationId" | "sequence">;
@@ -182,7 +182,7 @@ export async function createChat(session: Session, body: unknown) {
   const id = crypto.randomUUID();
   const chat: Chat = { vacancy: body, revision: 0, calls: 0, messages: [], expires: Date.now() + 86400000 };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, { ConditionCheck: session.guard }, ...putChat(id, chat),
+    ...writeChecks(session), ...putChat(id, chat),
   ] }));
   return { status: 201, data: summary(id, chat) };
 }
@@ -241,7 +241,7 @@ export async function editLetter(session: Session, chatId: string, body: unknown
     delete updated.latest;
   }
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, { ConditionCheck: session.guard }, ...putChat(chatId, updated, chat.revision, chunks(chat).length),
+    ...writeChecks(session), ...putChat(chatId, updated, chat.revision, chunks(chat).length),
   ] }));
   return { status: 200, data: updated };
 }
@@ -293,7 +293,7 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
     events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
   };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, { ConditionCheck: session.guard }, ...putChat(chatId, chat, revision, previousParts),
+    ...writeChecks(session), ...putChat(chatId, chat, revision, previousParts),
     { Put: {
       TableName, Item: operationItem(chatId, op), ConditionExpression: "attribute_not_exists(#key)",
       ExpressionAttributeNames: { "#key": "name" },
@@ -345,7 +345,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     const event = { chatId, operationId: turn.operationId, sequence, ...update };
     const next = { ...op, events: [...op.events, event] };
     const writes: TransactWriteItem[] = [
-      { ConditionCheck: session.access }, { ConditionCheck: session.guard },
+      ...writeChecks(session),
       { Put: { TableName, Item: operationItem(chatId, next), ConditionExpression: "#count = :count",
         ExpressionAttributeNames: { "#count": "count" }, ExpressionAttributeValues: { ":count": { N: String(sequence) } } } },
     ];
@@ -410,7 +410,7 @@ export async function conversation(session: Session, chatId: string, operationId
   if (!turn) return missing;
   // Only legacy clients can start a chat implicitly. A stale vacancy turn must
   // never recreate a swept chat, even if the original revision was zero.
-  if (!data && (turn.expectedRevision !== 0 || turn.languages)) return missing;
+  if (!data && (turn.expectedRevision !== 0 || isDeploymentId(chatId))) return missing;
 
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
@@ -436,7 +436,7 @@ async function saveLearning(session: Session, chatId: string, before: Chat, next
   change?: { profile: Profile; updated: Profile }) {
   const writes: TransactWriteItem[] | false = change
     ? profileWrites(session, change.profile, change.updated)
-    : [{ ConditionCheck: session.access }, { ConditionCheck: session.guard }];
+    : writeChecks(session);
   if (!writes) throw new Error("Profile too large");
   next.revision++;
   writes.push(...putChat(chatId, next, before.revision, chunks(before).length));

@@ -1597,6 +1597,9 @@ test("Restart sweeps expired chats and operation records while preserving the li
   const sweep = await handler({ httpMethod: "POST", path: "/maintenance", headers: {} });
   assert.equal(sweep.statusCode, 200);
   assert.equal([...records.keys()].some(key => key.includes(old.chat.slice(6))), false);
+  const replay = await handler({ httpMethod: "POST", headers: { ...headers, "X-Provider-Key": "example-key" },
+    path: "/v1/" + old.chat + "/turns", body: JSON.stringify(saved.turn) });
+  assert.equal(replay.statusCode, 404);
   assert.equal((await live.read()).vacancy.description, "Docker");
   assert.deepEqual(await live.request("profile"), profile);
   assert.equal((await live.request("applicant")).instructions, "Кратко");
