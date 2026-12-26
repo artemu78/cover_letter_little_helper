@@ -58,7 +58,8 @@ function stream(url: string, content?: string) {
 }
 
 // Keep the Lambda handler and graph real. Stand in for the two external services.
-function services(t: TestContext, response = stream, withProfile = true, extraFacts: object[] = []) {
+function services(t: TestContext, response: (url: string) => Response | Promise<Response> = stream, withProfile = true, extraFacts: object[] = [],
+  beforeWrite?: (items: TransactWriteItemsCommand["input"]["TransactItems"]) => void) {
   type Item = Record<string, AttributeValue>;
   const records = new Map<string, Item>([
     ["local", { id: { S: deploymentId } }],
@@ -90,6 +91,7 @@ function services(t: TestContext, response = stream, withProfile = true, extraFa
       return { Responses: command.input.TransactItems!.map(item => read(item.Get!.Key!)) };
     }
     assert.ok(command instanceof TransactWriteItemsCommand);
+    beforeWrite?.(command.input.TransactItems);
     for (const { Put, Update } of command.input.TransactItems!) {
       if (Put) {
         assert.ok(Buffer.byteLength(JSON.stringify(Put.Item)) < 400 * 1024, "DynamoDB item exceeds 400 KiB");
@@ -556,6 +558,251 @@ function letterApi(selection?: object) {
   };
 }
 
+test("Learning crosses chats only on success and a replay or revision does not save it twice", async t => {
+  services(t);
+  const first = await letterApi()("SQL\nDocker");
+  await first.send("Начать интервью");
+  await first.send("Разработал отчёты на SQL");
+  const before = await letterApi()("SQL");
+  assert.equal((await before.send("Начать интервью")).interview.current, "SQL");
+  const saved = await first.send("Сгенерировать сейчас", { operationId: "draft" });
+  const learned = await first.request("profile");
+  assert.equal(learned.version, 2);
+  assert.ok(learned.facts.some((fact: { value: string }) => fact.value === "Разработал отчёты на SQL"));
+  const next = await letterApi()("SQL");
+  assert.match((await next.send("Начать интервью", { languages: { letter: "ru", interview: "ru" } })).letter.text, /отчёты на SQL/);
+  await first.request(first.chat + "/turns", { operationId: "draft", action: "answer",
+    expectedRevision: saved.turn.expectedRevision, text: saved.turn.text });
+  await first.send("Без вступления");
+  assert.deepEqual(await first.request("profile"), learned);
+});
+
+test("Negative answers require approval, expire at day 90 and restart the clock on reconfirmation", async t => {
+  services(t);
+  const start = 1700000000000;
+  const day = 86400000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const create = letterApi();
+  const first = await create("Docker");
+  await first.send("Начать интервью");
+  const saved = await first.send("Нет");
+  assert.equal((await first.request("profile")).version, 1);
+  const approve = (chat: string, state: typeof saved) => first.request(chat + "/decisions",
+    { action: "save", id: state.reviews[0].fact.id, expectedRevision: state.revision });
+  const approved = await approve(first.chat, saved);
+  assert.deepEqual(approved.letter, saved.letter);
+  const profile = await first.request("profile");
+  assert.equal(profile.facts.at(-1).disclosure, "Private");
+  assert.equal(profile.facts.at(-1).answeredAt, start);
+  now += 89 * day;
+  const early = await create("Docker");
+  assert.ok((await early.send("Начать интервью")).letter);
+  now += day;
+  const due = await create("Docker");
+  assert.equal((await due.send("Начать интервью")).interview.current, "Docker");
+  const confirmed = await due.send("Нет");
+  await approve(due.chat, confirmed);
+  const updated = await due.request("profile");
+  assert.equal(updated.facts.length, profile.facts.length);
+  assert.equal(updated.facts.at(-1).answeredAt, now);
+  const next = await create("Docker");
+  assert.ok((await next.send("Начать интервью")).letter);
+});
+
+test("A declined sensitive answer is excluded from subsequent extraction and revisions", async t => {
+  services(t);
+  const { send, request, chat } = await letterApi()("Причина ухода");
+  await send("Начать интервью");
+  const saved = await send("Меня уволили за ошибку");
+  const declined = await request(chat + "/decisions", {
+    action: "decline", id: saved.reviews[0].fact.id, expectedRevision: saved.revision,
+  });
+  assert.deepEqual(declined.reviews, []);
+  const revised = await send("Сделай короче");
+  assert.deepEqual(revised.reviews, []);
+  assert.doesNotMatch(revised.letter.text, /уволили/);
+  assert.equal((await request("profile")).version, 1);
+});
+
+test("A failed draft retains answers and a failed extraction retries without redrafting", async t => {
+  const replies = [
+    { requirement: "SQL", question: "What did you build?" },
+    { done: true, resolved: "SQL" }, { letter: "Unsupported 100%" },
+    { done: true, resolved: "SQL" }, { letter: "I built SQL reports." },
+    { facts: [{ answer: 2, kind: "achievement", value: "Unsupported 100%", sensitive: false, negative: false }] },
+    { facts: [{ answer: 2, kind: "achievement", value: "I built SQL reports.", sensitive: false, negative: false }] },
+  ];
+  const calls = services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const selection = { provider: "openai", model: "example" };
+  const { send, request, chat } = await letterApi(selection)("SQL");
+  await send("Начать интервью");
+  const failed = await send("I built SQL reports.");
+  assert.equal(failed.letter, undefined);
+  assert.equal((await request("profile")).version, 1);
+  const saved = await send("I built SQL reports.", { action: "retry", retryOf: failed.active });
+  assert.equal(saved.letter.text, "I built SQL reports.");
+  assert.equal(saved.merges.length, 1);
+  assert.equal((await request("profile")).version, 1);
+  const retry = { action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision, selection };
+  const restored = await request(chat + "/decisions", retry);
+  assert.deepEqual(restored.letter, saved.letter);
+  assert.deepEqual(restored.messages, saved.messages);
+  assert.equal(restored.merges.length, 0);
+  assert.equal(restored.usage.input, 70);
+  assert.equal((await request("profile")).facts.at(-1).value, "I built SQL reports.");
+  assert.equal(calls.length, 7);
+  assert.doesNotMatch(await calls[6].text(), /Unsupported 100%|What did you build|Studio/);
+});
+
+test("A private linked fact blocks indirect disclosure through a story and an earlier answer", async t => {
+  const replies = [
+    { requirement: "SQL", question: "What did you do?" },
+    { done: true, resolved: "SQL" }, { letter: "I built reports." },
+    { facts: [{ answer: 2, kind: "achievement", value: "built reports", sensitive: true, negative: false }] },
+    { letter: "I worked on the Orion project." },
+  ];
+  const calls = services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Начать интервью");
+  const saved = await send("I built reports");
+  assert.equal((await request("profile")).version, 1);
+  const approved = await request(chat + "/decisions", {
+    action: "save", id: saved.reviews[0].fact.id, expectedRevision: saved.revision,
+  });
+  assert.deepEqual(approved.letter, saved.letter);
+  const profile = await request("profile");
+  assert.equal(profile.facts.at(-1).disclosure, "Private");
+  profile.stories = [{ id: "mixed", factIds: ["dev", profile.facts.at(-1).id], text: "Worked on Orion for the client" }];
+  await request("profile", profile, "PATCH");
+  const revision = await send("Make shorter");
+  assert.equal(revision.events.at(-1).type, "error");
+  const context = await letterContext(calls.at(-1)!);
+  assert.deepEqual(context.stories, []);
+  assert.deepEqual(context.answers, []);
+  assert.equal(context.previous, undefined);
+  assert.deepEqual(revision.letter, saved.letter);
+});
+
+test("A profile write failure preserves the letter and retries the validated batch once", async t => {
+  const replies = [
+    { requirement: "SQL", question: "What did you build?" },
+    { done: true, resolved: "SQL" }, { letter: "I built SQL reports." },
+    { facts: [{ answer: 2, kind: "achievement", value: "I built SQL reports.", sensitive: false, negative: false }] },
+  ];
+  let fail = true;
+  const calls = services(t, url => stream(url, JSON.stringify(replies.shift())), true, [], items => {
+    if (fail && items?.some(item => item.Put?.Item?.name.S === "profile#" + deploymentId)) {
+      fail = false;
+      throw new Error("Write failed");
+    }
+  });
+  const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Начать интервью");
+  const saved = await send("I built SQL reports.");
+  assert.equal(saved.events.at(-1).type, "done");
+  assert.equal((await request("profile")).version, 1);
+  const retry = { action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision };
+  const updated = await request(chat + "/decisions", retry);
+  assert.deepEqual(updated.letter, saved.letter);
+  assert.equal((await request("profile")).version, 2);
+  assert.equal(calls.length, 4);
+  await assert.rejects(request(chat + "/decisions", retry), /conflict/);
+  assert.equal((await request("profile")).version, 2);
+});
+
+test("A concurrent correction requires clarification before replacing the current fact", async t => {
+  const replies = [
+    { requirement: "Role", question: "Which role did you hold?" },
+    { done: true, resolved: "Role" }, { letter: "I work as an architect." },
+    { facts: [{ answer: 2, kind: "role", value: "Архитектор", existingId: "dev", change: "correction",
+      sensitive: false, negative: false }] },
+  ];
+  services(t, async url => {
+    if (replies.length === 1) {
+      const profile = await request("profile");
+      profile.facts[0].value = "Тимлид";
+      await request("profile", profile, "PATCH");
+    }
+    return stream(url, JSON.stringify(replies.shift()));
+  });
+  const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("Role");
+  await send("Начать интервью");
+  const saved = await send("Уточняю, я Архитектор");
+  assert.equal((await request("profile")).facts[0].value, "Тимлид");
+  const review = saved.reviews[0];
+  assert.equal(review.target.value, "Тимлид");
+  assert.equal(review.conflict, true);
+  await request(chat + "/decisions", { action: "replace", id: review.fact.id, expectedRevision: saved.revision });
+  assert.equal((await request("profile")).facts[0].value, "Архитектор");
+});
+
+test("A provider cannot skip a due negative answer or repeat an early one", async t => {
+  const start = 1700000000000;
+  let now = start + 89 * 86400000;
+  t.mock.method(Date, "now", () => now);
+  const replies = [
+    { requirement: "Docker", question: "Have you used Docker?" },
+    { done: true },
+    { requirement: "Docker", question: "Have you used Docker?" },
+  ];
+  services(t, url => stream(url, JSON.stringify(replies.shift())), true, [{
+    id: "gap", kind: "skill", negative: true, sensitive: true, confirmed: true, source: "interview",
+    value: "Нет", requirement: "Docker", answeredAt: start, disclosure: "Private",
+  }]);
+  const create = letterApi({ provider: "openai", model: "example" });
+  const early = await create("Docker");
+  assert.equal((await early.send("Начать интервью")).events.at(-1).type, "error");
+  now += 86400000;
+  const due = await create("Experience with Docker");
+  const asked = await due.send("Начать интервью");
+  assert.equal(asked.interview.current, "Experience with Docker");
+  assert.match(asked.messages.at(-1).text, /Docker/);
+});
+
+test("A layoff stays private and separate negative answers are keyed by requirement", async t => {
+  services(t);
+  const { send, request, chat } = await letterApi()("Docker\nSQL\nKafka");
+  await send("Начать интервью");
+  await send("I worked with Docker but was laid off");
+  await send("Нет");
+  let saved = await send("Нет");
+  assert.equal((await request("profile")).version, 1);
+  assert.equal(saved.reviews.length, 3);
+  for (const review of saved.reviews) {
+    saved = await request(chat + "/decisions", { action: "save", id: review.fact.id, expectedRevision: saved.revision });
+  }
+  const profile = await request("profile");
+  assert.deepEqual(profile.facts.slice(2).map((fact: { disclosure: string }) => fact.disclosure), ["Private", "Private", "Private"]);
+  assert.deepEqual(profile.facts.filter((fact: { negative: boolean }) => fact.negative)
+    .map((fact: { requirement: string }) => fact.requirement), ["SQL", "Kafka"]);
+});
+
+test("A provider cannot silently replace a role with two incompatible corrections", async t => {
+  const replies = [
+    { requirement: "Role", question: "Which role did you hold?" },
+    { done: true, resolved: "Role" }, { letter: "I am applying for the role." },
+    { facts: ["Architect", "Manager"].map(value => ({ answer: 2, kind: "role", value, existingId: "dev",
+      change: "correction", sensitive: false, negative: false })) },
+  ];
+  services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const { send, request } = await letterApi({ provider: "openai", model: "example" })("Role");
+  await send("Начать интервью");
+  const saved = await send("Architect or Manager");
+  assert.equal((await request("profile")).facts[0].value, "Разработчик");
+  assert.equal(saved.reviews.length, 2);
+});
+
+test("A partial reference to a private fact is blocked before streaming", async t => {
+  services(t, url => stream(url, JSON.stringify({ letter: "I automated payroll." })), true, [
+    { id: "payroll", kind: "project", value: "payroll reconciliation", confirmed: true, disclosure: "Private", source: "cv" },
+  ]);
+  const { send } = await letterApi({ provider: "openai", model: "example" })("Engineering");
+  const saved = await send("Сгенерировать сейчас");
+  assert.equal(saved.events.at(-1).type, "error");
+  assert.equal(saved.letter, undefined);
+});
+
 test("Generate now skips the outstanding employer question without treating the command as evidence", async t => {
   const replies = [{ done: true }, { question: "When can you start?" }, { letter: "I’m applying for the Engineer role." }];
   const calls = services(t, url => stream(url, JSON.stringify(replies.shift())));
@@ -932,8 +1179,11 @@ test("Interview keeps overlapping roles, skips and unconfirmed outcomes within o
   assert.equal(end.interview.current, undefined);
   assert.equal(end.messages.at(-1).text, end.letter.text);
   assert.match(end.letter.text, /Инженер/);
-  assert.equal((await answer(second.id, "Начать интервью")).messages.at(-1).text, start.messages.at(-1).text);
-  assert.deepEqual(await request("profile"), approved);
+  assert.match((await answer(second.id, "Начать интервью")).messages.at(-1).text, /Docker/);
+  const learned = await request("profile");
+  assert.deepEqual(learned.facts.slice(0, -1), approved.facts);
+  assert.equal(learned.facts.at(-1).value, "Оптимизировал запросы для ускорения отчётов");
+  assert.deepEqual(end.reviews.map((item: { fact: { value: string } }) => item.fact.value), ["Нет, с Docker не работал"]);
 });
 
 test("The model receives the latest profile and only this interview, and invalid questions stay out of chat", async t => {
@@ -1187,6 +1437,36 @@ test("supported vacancies and tab changes restore only the matching answer", asy
   await paste.waitFor();
   assert.equal(created.length, 6);
   assert.equal(writes.filter(path => path.endsWith("/turns")).length, 1);
+});
+
+test("Chrome restores a pending saving decision and approves without another draft", async t => {
+  services(t);
+  const { browser, panelUrl } = await launchExtension(t);
+  const turns: string[] = [];
+  await browser.route(endpoint + "/**", panelApi((path, request) => {
+    if (path.endsWith("/turns")) turns.push(request.postDataJSON().text);
+  }));
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto(panelUrl);
+  const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  await page.getByLabel("Идентификатор развёртывания").fill(deploymentId);
+  await click("Проверить подключение");
+  await page.getByLabel("Код сопряжения").fill("a".repeat(96));
+  await click("Подключить устройство");
+  await page.getByLabel("Описание вакансии").fill("Docker");
+  await click("Создать чат");
+  await click("Начать интервью");
+  await page.getByText("What experience do you have with “Docker”?").waitFor();
+  await page.getByLabel("Сообщение").fill("Нет");
+  await click("Отправить");
+  await page.getByText("Сохранить в профиле опыта?").waitFor();
+  await page.reload();
+  await click("Сохранить факт");
+  await page.getByText("Решение сохранено").waitFor();
+  await click("Посмотреть и изменить профиль");
+  await page.getByText("Нет опыта · Docker").waitFor();
+  assert.deepEqual(turns, ["Начать интервью", "Нет"]);
 });
 
 test("Chrome restores independent language choices and skips an unanswered question", async t => {

@@ -26,7 +26,7 @@ export async function readProfile(session: Session): Promise<Profile> {
   return JSON.parse(parts.map(part => part.Item!.data.S!).join(""));
 }
 
-export async function writeProfile(session: Session, before: Profile, profile: Profile) {
+export function profileWrites(session: Session, before: Profile, profile: Profile) {
   const data = chunks(profile);
   if (data.length > 10) return false;
   const items: TransactWriteItem[] = [
@@ -46,6 +46,12 @@ export async function writeProfile(session: Session, before: Profile, profile: P
   for (let index = data.length; index < oldCount; index++) {
     items.push({ Delete: { TableName, Key: key(session, index) } });
   }
+  return items;
+}
+
+export async function writeProfile(session: Session, before: Profile, profile: Profile) {
+  const items = profileWrites(session, before, profile);
+  if (!items) return false;
   await db.send(new TransactWriteItemsCommand({ TransactItems: items }));
   return true;
 }

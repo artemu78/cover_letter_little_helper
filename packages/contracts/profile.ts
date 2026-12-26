@@ -20,6 +20,9 @@ export interface Fact {
   confirmed: boolean;
   source: "cv" | "interview";
   answeredAt?: number;
+  negative?: boolean;
+  sensitive?: boolean;
+  requirement?: string;
 }
 
 export interface Story {

@@ -1,4 +1,37 @@
 import type { Selection, Usage } from "./providers.ts";
+import type { Fact } from "./profile.ts";
+
+export interface Answer {
+  index: number;
+  at: number;
+  requirement?: string;
+  negative?: boolean;
+}
+
+export interface Candidate {
+  answer: number;
+  fact: Fact;
+  target?: Fact;
+  conflict?: boolean;
+  linked?: boolean;
+  approved?: boolean;
+}
+
+export interface Merge {
+  letter: string;
+  from: number;
+  through: number;
+  selection?: Selection;
+  lease?: number;
+  candidates?: Candidate[];
+}
+
+export interface LearningDecision {
+  expectedRevision: number;
+  action: "retry" | "save" | "replace" | "decline";
+  id: string;
+  selection?: Selection;
+}
 
 export const languages = { auto: "Язык вакансии", ru: "Русский", en: "English", de: "Deutsch",
   fr: "Français", es: "Español", it: "Italiano", pt: "Português", zh: "中文", ja: "日本語" };
@@ -74,6 +107,12 @@ export const decisions = {
 export type Decision = keyof typeof decisions.conflict | keyof typeof decisions.ask;
 
 export interface Chat {
+  answers?: Answer[];
+  mergedThrough?: number;
+  merges?: Merge[];
+  reviews?: Candidate[];
+  declined?: number[];
+  links?: { answer: number; factId: string; value: string }[];
   decision?: { kind: "conflict" | "question" } | { kind: "ask"; fingerprint: string };
   choice?: "personal" | "employer";
   conflictVersion?: number;
@@ -116,6 +155,7 @@ export const chatCollection = "/v1/chats";
 export const chatsPath = chatCollection + "/";
 export const chatDetail = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})$/;
 export const letterRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/letter$/;
+export const decisionRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/decisions$/;
 export const chatRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/(turns|operations\/([a-zA-Z0-9_-]{1,64}))$/;
 export const operationPath = (chatId: string, operationId: string) =>
   chatsPath + chatId + "/operations/" + operationId;
