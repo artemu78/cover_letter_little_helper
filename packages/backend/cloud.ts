@@ -3,7 +3,16 @@ import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { requestLimit, chatRoute, type Event } from "@helper/contracts";
 import { handler } from "./handler.ts";
-export { maintain } from "./retention.ts";
+import { reportHttpFailure } from "../contracts/diagnostics.ts";
+import { maintain as cleanup } from "./retention.ts";
+
+export async function maintain() {
+  try {
+    await cleanup();
+  } catch {
+    throw new Error("Maintenance failed");
+  }
+}
 
 interface FunctionRequest {
   requestContext: { http: { method: string } };
@@ -30,6 +39,7 @@ export async function serve(event: FunctionRequest, open: (metadata: Metadata) =
   const path = event.rawPath;
   const body = event.isBase64Encoded && event.body ? Buffer.from(event.body, "base64").toString() : event.body;
   if (body && Buffer.byteLength(body) > requestLimit(path)) {
+    reportHttpFailure(path, 413);
     const response = open({ statusCode: 413, headers: { "Cache-Control": "no-store", "Content-Type": "application/json" } });
     response.write(JSON.stringify({ error: "tooLarge" }));
     response.end();
@@ -72,5 +82,11 @@ export async function serve(event: FunctionRequest, open: (metadata: Metadata) =
   await finished(stream, { cleanup: true });
 }
 
-export const api = globalThis.awslambda?.streamifyResponse?.((event, stream) => serve(event, metadata =>
-  awslambda.HttpResponseStream.from(stream, metadata)));
+export const api = globalThis.awslambda?.streamifyResponse?.(async (event, stream) => {
+  try {
+    await serve(event, metadata => awslambda.HttpResponseStream.from(stream, metadata));
+  } catch {
+    // Lambda logs uncaught errors, including the original message and stack.
+    throw new Error("API response failed");
+  }
+});

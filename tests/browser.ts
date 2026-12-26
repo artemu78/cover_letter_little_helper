@@ -3,8 +3,9 @@ import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
+import { buildExtension } from "../scripts/extension.ts";
 
-export async function launchExtension(t: TestContext, profile = "", args: string[] = [], granted: string[] = []) {
+export async function launchExtension(t: TestContext, profile = "", args: string[] = [], granted: string[] = [], sentryDsn?: string) {
   let extension = resolve("dist/extension");
   let copy: string | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
@@ -15,10 +16,11 @@ export async function launchExtension(t: TestContext, profile = "", args: string
       if (copy) await rm(copy, { recursive: true, force: true });
     }
   });
-  if (granted.length) {
+  if (granted.length || sentryDsn) {
     // Pregrant only the simulated hosts in a disposable copy of the packaged extension.
     copy = await mkdtemp(tmpdir() + "/helper-");
-    await cp(extension, copy, { recursive: true });
+    if (sentryDsn) await buildExtension(copy, sentryDsn);
+    else await cp(extension, copy, { recursive: true });
     extension = copy;
     const manifest = JSON.parse(await readFile(copy + "/manifest.json", "utf8"));
     manifest.host_permissions.push(...granted.map(origin => origin + "/*"));

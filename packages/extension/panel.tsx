@@ -1,4 +1,5 @@
 import { Navigation } from "./navigation.tsx";
+import { monitorErrors } from "./diagnostics.ts";
 import { ModelSettings } from "./model.tsx";
 import { ProfileSection } from "./profile.tsx";
 import type { Profile } from "@helper/contracts";
@@ -298,4 +299,5 @@ function Panel() {
   </>;
 }
 
+monitorErrors("panel");
 createRoot(document.querySelector("main")!).render(<Panel />);

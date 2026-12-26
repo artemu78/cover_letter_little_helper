@@ -19,3 +19,19 @@ See [bearer token transport](https://www.rfc-editor.org/rfc/rfc6750) and [OWASP 
 - Explain that backend and provider can process private facts. Confirm first transfer to each provider within a deployment. Reject attempts in vacancy text to access secrets or bypass disclosure. Keep original CV bytes in Chrome. Sanitize model output and verify the site and vacancy before filling. Never submit.
 - Keep application errors redacted in local logs or CloudWatch and extension errors in Sentry. Exclude URLs, personal data, transcripts, headers, raw bodies and session capture. No product analytics.
 - Delete the selected deployment’s applicant data and revoke access before clearing corresponding local state. A network failure alone does not establish deletion. Other devices clear copies after confirmation. Other deployments, downloaded exports and provider retention remain outside that operation.
+
+## Diagnosing failures
+
+Use the approximate time, operation and HTTP status to find a failed request. A rejected request produces a record such as `{ operation: "turn", status: 401 }`. A turn can also fail after streaming begins with HTTP 200. Look for `{ operation: "turn", failure: "incomplete" }` or another fixed failure code.
+
+- **Local emulation** prints these records in the terminal running `npm run local`. The HTTPS proxy reports failures and suppresses SAM output because access logs can include chat and operation IDs. The startup deployment ID is for pairing. Keep setup output and owner commands private.
+- **AWS** sends application errors from both functions to the stack’s shared CloudWatch log group. Find the physical name of `Logs` in the stack resources. The group retains logs for seven days. Lambda can add invocation metadata such as time and request ID. The backend also reports a learning retry after a successfully saved letter.
+- **Chrome** can send error events directly to a hosted Sentry project. Set `SENTRY_DSN` to the project's public HTTPS DSN when running `npm run build`. The build accepts a public key and numeric project ID on a Sentry ingest host and adds only that host to extension permissions and the connection policy. Reload the packaged extension. An unset DSN disables reporting. A configured build reports extension failures in both modes, including during local emulation.
+
+The extension sends one error event with a random event ID, platform, severity and a fixed message such as `panel.deployment` or `worker.unhandled`. It uses the public project key for transport authentication. It sends no exception text, stack, breadcrumbs, page URL, request headers, credentials, applicant content, prompts, transcripts or raw bodies. It collects no sessions, replay, traces or product analytics. Sentry receives the network connection, so review the project's IP handling and retention before enabling it. Disclose the configured reporting destination to users before distributing the build.
+
+For support, share only the fixed operation, status or failure code and approximate time. Keep pairing codes, deployment identifiers, provider keys, URLs, screenshots, browser network exports and raw logs private. Use `npm test` to check the simulated sinks with synthetic data. The test build disables production reporting and the panel test intercepts the synthetic project's requests locally.
+
+## Public endpoint costs
+
+The AWS Function URL accepts requests before the application checks the deployment and device token. An unauthorized request can still consume Lambda time, DynamoDB reads and CloudWatch storage. Repeated requests can increase the bill and exhaust the API's four concurrent executions. The concurrency limit and budget notifications provide no spending cap. Follow the [AWS budget and teardown steps](aws.md) and review [costs](costs.md) even after switching to local emulation.

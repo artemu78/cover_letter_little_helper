@@ -5,6 +5,7 @@ import {
 } from "@helper/contracts";
 
 import { clearOriginals } from "./cv-store.ts";
+import { reportExtensionError } from "./diagnostics.ts";
 
 const storage = chrome.storage.local;
 export interface Target {
@@ -48,11 +49,19 @@ export function selectTarget(target: Target) {
   }));
 }
 
-export function fetchTarget(target: Target, path: string, options: RequestInit = {}) {
-  return fetch(target.origin + path, {
-    ...options, credentials: "omit", redirect: "error", cache: "no-store",
-    signal: options.signal ?? AbortSignal.timeout(15000),
-  });
+export async function fetchTarget(target: Target, path: string, options: RequestInit = {}) {
+  try {
+    const response = await fetch(target.origin + path, {
+      ...options, credentials: "omit", redirect: "error", cache: "no-store",
+      signal: options.signal ?? AbortSignal.timeout(15000),
+    });
+    // A missing operation during recovery is an expected polling result.
+    if (!response.ok && response.status !== 404) reportExtensionError("panel.http");
+    return response;
+  } catch (error) {
+    reportExtensionError("panel.network");
+    throw error;
+  }
 }
 
 async function request(target: Target, path: string, options: RequestInit = {}) {
@@ -72,9 +81,14 @@ async function request(target: Target, path: string, options: RequestInit = {}) 
   if (response.status === 422) throw new ConnectionError("Проверьте API-ключ провайдера.");
   if (response.status === 409) throw new ConnectionError("Настройки изменились на другом устройстве. Проверьте подключение, чтобы загрузить новую версию.");
   if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
-  const body: unknown = await response.json();
-  if (!body || typeof body !== "object") throw new Error("Expected a JSON object");
-  return body;
+  try {
+    const body: unknown = await response.json();
+    if (!body || typeof body !== "object") throw new Error("Expected a JSON object");
+    return body;
+  } catch (error) {
+    reportExtensionError("panel.response");
+    throw error;
+  }
 }
 
 export async function profileRequest<T>(target: Target, token: string, path: string, body?: unknown, apiKey?: string) {
@@ -147,9 +161,13 @@ export async function verify(target: Target) {
   await restrictStorage();
   const health: unknown = await request(target, healthPath, { headers: { "X-Deployment-Id": target.id } });
   if (!isHealth(health) || health.mode !== (target.owner ? "aws" : "local") || health.owner !== target.owner) {
+    reportExtensionError("panel.deployment");
     throw new ConnectionError("Несовместимый сервер. Проверьте режим, владельца и версию.");
   }
-  if (health.deploymentId !== target.id) throw new ConnectionError("Идентификатор сервера не совпадает. Проверьте данные в терминале.");
+  if (health.deploymentId !== target.id) {
+    reportExtensionError("panel.deployment");
+    throw new ConnectionError("Идентификатор сервера не совпадает. Проверьте данные в терминале.");
+  }
   if (health.deleted) throw new DeletedDeployment("Данные удалены.");
   return health;
 }

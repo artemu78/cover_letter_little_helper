@@ -5,6 +5,7 @@ import {
 } from "@helper/contracts";
 import { Letter } from "./letter.tsx";
 import { type Target, key as deploymentKey, fetchTarget, savedModel, verify, withDevice } from "./connection.ts";
+import { reportExtensionError } from "./diagnostics.ts";
 
 
 const failures = {
@@ -246,10 +247,12 @@ export function Conversation({ target, token, chat, tab, onActivity, onExpired, 
             if (event.type === "progress") setProgress("Готовим ответ…");
             if (event.type === "delta") setPartial(value => value + event.text);
             if (event.type === "usage") setProgress("Сохраняем ответ…");
+            if (event.type === "error") reportExtensionError("panel.turn");
           }
         }
       } catch {
         // A lost response can still represent a committed turn.
+        reportExtensionError("panel.stream");
         setProgress("Проверяем статус…");
       }
       if (mounted.current) {
