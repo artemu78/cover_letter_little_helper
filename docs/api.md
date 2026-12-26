@@ -21,7 +21,7 @@ Both modes expose the same proposed /v1 contracts. The extension binds each oper
 
 Deletion requires a valid device token and an exact JSON body with `confirm: true` and the selected `deploymentId`. The server blocks writes, removes the deployment’s records, then returns `deleted: true` with the retired ID. The local server assigns a new ID and keeps a receipt containing only the retired ID and deletion flag. A device can verify the receipt through `GET /health` with the retired ID in `X-Deployment-Id` and no credentials. Clear local copies only after a matching confirmation.
 
-The local process calls `POST /maintenance` on the internal SAM endpoint before accepting traffic and periodically thereafter. It resumes interrupted deletion and removes expired chats after checking their stored revision and deadline. This route is internal to the local process.
+The local process runs the owner maintenance command on the private Docker network before accepting traffic and periodically thereafter. It resumes interrupted deletion and removes expired chats after checking their stored revision and deadline. During deletion the active deployment ID is absent, so older servers reject the volume until cleanup finishes.
 
 Example turn
 

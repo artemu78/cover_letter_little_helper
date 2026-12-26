@@ -2,7 +2,7 @@ import { Navigation } from "./navigation.tsx";
 import { ModelSettings } from "./model.tsx";
 import { ProfileSection } from "./profile.tsx";
 import type { Profile } from "@helper/contracts";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { endpoint, isDeploymentId } from "@helper/contracts";
 import { clearDeployment, ConnectionError, DeletedDeployment, deleteApplicant, key, pair, preferences, savedTarget, verify, type Draft, type DeviceModel } from "./connection.ts";
@@ -17,8 +17,11 @@ function Panel() {
   const [model, setModel] = useState<DeviceModel>();
   const [profile, setProfile] = useState<Profile>();
   const [confirming, setConfirming] = useState(false);
+  const connection = useRef(0);
 
   function cleared() {
+    connection.current++;
+    setChecking(false);
     setId("");
     setCode("");
     setVerified(false);
@@ -53,6 +56,7 @@ function Panel() {
   }
 
   async function connect(target: string, action: "check" | "pair" | "save") {
+    const attempt = ++connection.current;
     setChecking(true);
     setConfirming(false);
     setModel(undefined);
@@ -61,21 +65,25 @@ function Panel() {
     setVerified(false);
     try {
       await verify(target);
+      if (connection.current !== attempt) return;
       setVerified(true);
       if (action === "pair") {
         setCode("");
         await pair(target, code.trim());
+        if (connection.current !== attempt) return;
       }
       const result = await preferences(target, action === "save" ? draft : undefined);
+      if (connection.current !== attempt) return;
       setDraft(result ?? undefined);
       if (result === null) setStatus("Доступ отклонён. Подключите устройство заново.");
       else setStatus(action === "save" ? "Сохранено" : "Подключено");
     } catch (error) {
+      if (connection.current !== attempt) return;
       if (error instanceof DeletedDeployment) return await confirmLocalDeletion(target);
       setStatus(error instanceof ConnectionError ? error.message :
         "Сервер недоступен. Проверьте запуск и доверие к сертификату.");
     } finally {
-      setChecking(false);
+      if (connection.current === attempt) setChecking(false);
     }
   }
 

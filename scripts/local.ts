@@ -1,4 +1,5 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:https";
@@ -169,12 +170,12 @@ async function readSamHealth(target?: string) {
   return body;
 }
 
-// Only the local process can reach maintenance through the loopback SAM API.
+// Run maintenance on the private network without exposing an HTTP route.
 async function maintain() {
-  const response = await fetch(samAddress.origin + "/maintenance", {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(25000),
-  });
-  if (!response.ok || !(await response.json()).completed) throw new Error("Maintenance failed");
+  await promisify(execFile)("docker", [
+    "run", "--rm", "--network", "cover-letter-local", "-e", "DYNAMODB_ENDPOINT=http://dynamodb:8000",
+    "-v", process.cwd() + "/dist/owner:/app:ro", "node:22-slim", "node", "/app/owner.mjs", "maintain",
+  ], { env, timeout: 25000 });
 }
 
 const env = {

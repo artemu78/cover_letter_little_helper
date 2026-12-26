@@ -3,7 +3,7 @@ import {
   type AttributeValue, type TransactWriteItem, ScanCommand, GetItemCommand,
   TransactWriteItemsCommand, TransactionCanceledException,
 } from "@aws-sdk/client-dynamodb";
-import { db, TableName, localKey } from "./database.ts";
+import { db, deploymentState, TableName, localKey } from "./database.ts";
 import type { authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
@@ -55,6 +55,11 @@ async function expire(head: RecordItem, children: string[]) {
 
 async function sweep() {
   const cutoff = Date.now();
+  // Scan pages are not a snapshot. Capture revisions before listing children
+  // so a late retry either appears in the second pass or invalidates the guard.
+  const heads = (await records()).filter(item =>
+    item.name.S!.startsWith("chat#") && Number(item.expires?.N) <= cutoff);
+  if (!heads.length) return;
   const items = await records();
   const children = new Map<string, string[]>();
   for (const item of items) {
@@ -65,18 +70,14 @@ async function sweep() {
     group.push(name);
     children.set(child[1], group);
   }
-  for (const head of items) {
-    const name = head.name.S!;
-    if (name.startsWith("chat#") && Number(head.expires?.N) <= cutoff) {
-      await expire(head, children.get(name.slice(5)) ?? []);
-    }
+  for (const head of heads) {
+    await expire(head, children.get(head.name.S!.slice(5)) ?? []);
   }
 }
 
-export async function maintain(id: string) {
-  const state = await db.send(new GetItemCommand({ TableName, Key: localKey, ConsistentRead: true }));
-  if (state.Item?.id.S !== id) return;
-  if (state.Item.purging?.BOOL) await purge(id);
+export async function maintain() {
+  const state = await deploymentState();
+  if (state.purging) await purge(state.id);
   else await sweep();
 }
 
@@ -96,8 +97,8 @@ function owned(item: RecordItem, id: string) {
 
 async function purge(id: string) {
   const condition = {
-    TableName, Key: localKey, ConditionExpression: "id = :id AND purging = :yes",
-    ExpressionAttributeValues: { ":id": { S: id }, ":yes": { BOOL: true } },
+    TableName, Key: localKey, ConditionExpression: "purging = :id AND attribute_not_exists(id)",
+    ExpressionAttributeValues: { ":id": { S: id } },
   };
   const names = (await records()).filter(item => owned(item, id)).map(item => item.name.S!);
   for (const group of batches(names)) {
@@ -116,8 +117,8 @@ async function purge(id: string) {
 export async function erase(session: Session) {
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
     { ConditionCheck: session.access },
-    { Update: { ...session.guard, UpdateExpression: "SET purging = :yes",
-      ExpressionAttributeValues: { ...session.guard.ExpressionAttributeValues, ":yes": { BOOL: true } } } },
+    // Older servers reject a deployment with no valid ID, even during rollback.
+    { Update: { ...session.guard, UpdateExpression: "SET purging = :id REMOVE id" } },
   ] }));
   await purge(session.deploymentId);
 }

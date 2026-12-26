@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { chatCollection, isVacancy, type ChatSummary, type Vacancy } from "@helper/contracts";
-import { key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
+import { confirmedExpired, key as deploymentKey, profileRequest, withDevice } from "./connection.ts";
 import { capture, captureKey, identify } from "./vacancy.ts";
 import { Conversation } from "./conversation.tsx";
 
@@ -48,6 +48,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   const identity = identify(tab.url);
   const [history, setHistory] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<ChatSummary>();
+  const selection = useRef(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [pasting, setPasting] = useState(!identity);
@@ -61,17 +62,25 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
   async function prune(live: ChatSummary[], session: Record<string, unknown>, previousLast: unknown) {
     const active = new Set(live.map(item => item.id));
     const prefix = deploymentKey(id) + "/conversation/";
-    const expired = Object.keys(session).filter(name => {
-      if (name.startsWith(prefix)) return !active.has(name.slice(prefix.length).split("/")[1]);
-      if (!name.startsWith("pasted/") || !name.endsWith("/" + id)) return false;
+    const candidates = new Map<string, string>();
+    for (const name of Object.keys(session)) {
+      if (name.startsWith(prefix)) candidates.set(name, name.slice(prefix.length).split("/")[1]);
+      if (!name.startsWith("pasted/") || !name.endsWith("/" + id)) continue;
       const previous = session[name] as { id: string } | undefined;
-      return !previous || !active.has(previous.id);
-    });
+      if (previous?.id) candidates.set(name, previous.id);
+    }
+    if (typeof previousLast === "string") candidates.set(last, previousLast);
+    const expired = new Set<string>();
+    for (const chatId of new Set(candidates.values())) {
+      if (!active.has(chatId) && await confirmedExpired(id, token, chatId)) expired.add(chatId);
+    }
+    if (!expired.size) return;
     await withDevice(id, async () => {
-      const current = await chrome.storage.session.get(expired);
-      const unchanged = expired.filter(name => JSON.stringify(current[name]) === JSON.stringify(session[name]));
+      const keys = [...candidates.keys()].filter(name => name !== last && expired.has(candidates.get(name)!));
+      const current = await chrome.storage.session.get(keys);
+      const unchanged = keys.filter(name => JSON.stringify(current[name]) === JSON.stringify(session[name]));
       await chrome.storage.session.remove(unchanged);
-      if (typeof previousLast === "string" && !active.has(previousLast) &&
+      if (typeof previousLast === "string" && expired.has(previousLast) &&
           (await chrome.storage.local.get(last))[last] === previousLast) await chrome.storage.local.remove(last);
     });
   }
@@ -84,17 +93,19 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
       const remaining = history.filter(item => item.expires > now);
       setHistory(remaining);
       if (chat && chat.expires <= now) select();
+      const generation = selection.current;
       // Another device may have moved the deadline. Only prune after a
       // successful read of the authoritative list.
       void load().then(list => {
         const renewed = list.find(item => item.id === chat?.id);
-        if (renewed && chat && chat.expires <= now) select(renewed);
+        if (renewed && chat && chat.expires <= now && generation === selection.current) select(renewed);
       }).catch(() => {});
     }, Math.max(0, earliest - Date.now()));
     return () => clearTimeout(timer);
   }, [history, chat]);
 
   function select(next?: ChatSummary) {
+    selection.current++;
     setChat(next);
     setPasting(!next && !identity);
     setError("");

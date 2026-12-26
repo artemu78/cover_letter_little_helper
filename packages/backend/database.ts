@@ -55,9 +55,10 @@ export async function deploymentState() {
     }
     result = await db.send(read);
   }
-  const id = result.Item?.id?.S;
+  const pending = result.Item?.purging?.S;
+  const id = pending ?? result.Item?.id?.S;
   if (!isDeploymentId(id)) throw new Error("Invalid deployment");
-  return { id, purging: result.Item?.purging?.BOOL === true };
+  return { id, purging: !!pending };
 }
 
 export async function deploymentId() {

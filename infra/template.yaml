@@ -26,11 +26,6 @@ Resources:
           Properties:
             Path: /health
             Method: GET
-        Maintenance:
-          Type: Api
-          Properties:
-            Path: /maintenance
-            Method: POST
         Pair:
           Type: Api
           Properties:

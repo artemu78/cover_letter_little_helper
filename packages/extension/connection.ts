@@ -1,7 +1,7 @@
 import {
   applicantPath, endpoint, healthPath, isCredential, isDeploymentId, isLocalHealth,
   isPreferences, pairPath, type Preferences, type Selection, type Limits, type Model, type Provider, providerPath,
-  isProviderKey, isLimits, isSelection, profilePath, previewPath, approvePath,
+  isProviderKey, isLimits, isSelection, profilePath, previewPath, approvePath, chatsPath, chatDetail,
 } from "@helper/contracts";
 
 import { clearOriginals } from "./cv-store.ts";
@@ -25,11 +25,15 @@ export async function savedTarget() {
   return isDeploymentId(id) ? id : "";
 }
 
-async function request(path: string, options: RequestInit = {}) {
-  const response = await fetch(endpoint + path, {
+function fetchLocal(path: string, options: RequestInit = {}) {
+  return fetch(endpoint + path, {
     ...options, credentials: "omit", redirect: "error", cache: "no-store",
     signal: AbortSignal.timeout(15000),
   });
+}
+
+async function request(path: string, options: RequestInit = {}) {
+  const response = await fetchLocal(path, options);
   if (response.status === 401 && path !== healthPath) return null;
   if (response.status === 413) throw new ConnectionError("Слишком большой объём данных. Сократите текст профиля.");
   if (response.status === 400 && (path === profilePath || path === approvePath)) {
@@ -67,6 +71,23 @@ export async function profileRequest<T>(id: string, token: string, path: string,
 
 export class DeletedDeployment extends ConnectionError {}
 
+// Called only after a verified history read. An omitted chat can still be live
+// if another device renewed it while history was being scanned.
+export async function confirmedExpired(id: string, token: string, chatId: string) {
+  const path = chatsPath + chatId;
+  if (!chatDetail.test(path)) return false;
+  try {
+    const response = await fetchLocal(path, {
+      headers: { "X-Deployment-Id": id, Authorization: "Bearer " + token },
+    });
+    if (response.status !== 410 && response.status !== 404) return false;
+    const body = await response.json();
+    return body?.error === (response.status === 410 ? "expired" : "unknown");
+  } catch {
+    return false;
+  }
+}
+
 export async function clearDeployment(id: string) {
   await navigator.locks.request(key(id), async () => {
     await navigator.locks.request("cv/" + id, () => clearOriginals(id));
@@ -75,10 +96,12 @@ export async function clearDeployment(id: string) {
     const drafts = Object.keys(session).filter(name => name.startsWith(prefix) ||
       (name.startsWith("pasted/") && name.endsWith("/" + id)));
     await chrome.storage.session.remove(drafts);
-    const local = await storage.get(selected);
-    const remove = [key(id), modelKey(id), "last-chat/" + id];
-    if (local[selected] === id) remove.push(selected);
-    await storage.remove(remove);
+    await navigator.locks.request(selected, async () => {
+      const local = await storage.get(selected);
+      const remove = [key(id), modelKey(id), "last-chat/" + id];
+      if (local[selected] === id) remove.push(selected);
+      await storage.remove(remove);
+    });
   });
 }
 
@@ -116,7 +139,7 @@ export async function pair(id: string, code: string) {
     });
     if (!result) throw new ConnectionError("Код недействителен. Получите новый код в терминале.");
     if (!("token" in result) || !isCredential(result.token)) throw new Error("Invalid pairing response");
-    await storage.set({ [key(id)]: result.token, [selected]: id });
+    await navigator.locks.request(selected, () => storage.set({ [key(id)]: result.token, [selected]: id }));
   });
 }
 

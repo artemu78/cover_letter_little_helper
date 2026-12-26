@@ -1,5 +1,5 @@
 import { db, deploymentState } from "./database.ts";
-import { deleted, erase, maintain } from "./retention.ts";
+import { deleted, erase } from "./retention.ts";
 import { authorize, redeem, writeChecks } from "./devices.ts";
 import { conversation, decide, editLetter, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
@@ -151,10 +151,6 @@ function failure(error: unknown) {
 export async function handler(event: Request) {
   try {
     const { id, purging } = await deploymentState();
-    if (event.httpMethod === "POST" && event.path === "/maintenance") {
-      await maintain(id);
-      return reply(200, { completed: true });
-    }
     if (purging) return reply(503, { error: "unavailable" });
     const input = Object.fromEntries(Object.entries(event.headers).map(([key, value]) => [key.toLowerCase(), value]));
     if (event.httpMethod === "GET" && event.path === "/health") {

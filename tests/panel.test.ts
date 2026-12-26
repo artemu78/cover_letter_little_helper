@@ -301,6 +301,96 @@ test("closed panel stays passive, then verifies only the expected local deployme
   assert.deepEqual(new Set(requests), new Set(["https://127.0.0.1:3443/health"]));
 });
 
+test("A renewed chat cannot take focus from a newer history selection", async t => {
+  const { browser, panelUrl } = await launchExtension(t);
+  const id = crypto.randomUUID();
+  const chats = ["Alpha", "Beta"].map(title => ({
+    id: title, title, employer: "Studio", expires: Date.now() + 86400000,
+  }));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  let reads = 0;
+  await browser.route(endpoint + "/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/health") return route.fulfill({ json: { version: 1, mode: "local", deploymentId: id,
+      capabilities: ["health", "interview", "letter"] } });
+    if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
+    if (path === "/v1/chats") {
+      reads++;
+      if (reads === 2) chats[0].expires = Date.now() + 600;
+      if (reads === 3) {
+        started();
+        await gate;
+        chats[0].expires = Date.now() + 86400000;
+      }
+      return route.fulfill({ json: chats });
+    }
+    if (path.startsWith("/v1/chats/")) {
+      const chat = chats.find(item => path.endsWith(item.id));
+      return route.fulfill({ json: { ...chat, revision: 0, messages: [] } });
+    }
+    return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
+  });
+  const page = await browser.newPage();
+  await page.goto(panelUrl);
+  await page.evaluate(async ({ id, endpoint }) => {
+    await chrome.storage.local.set({ [endpoint + "/selected"]: id, [endpoint + "/" + id]: "b".repeat(96),
+      ["last-chat/" + id]: "Alpha" });
+  }, { id, endpoint });
+  await page.reload();
+  await page.getByRole("heading", { name: "Alpha" }).waitFor();
+  await page.getByText("История").click();
+  await waiting;
+  await page.getByRole("button", { name: /Beta/ }).click();
+  await page.getByRole("heading", { name: "Beta" }).waitFor();
+  release();
+  await page.getByRole("button", { name: /Alpha/ }).waitFor();
+  assert.equal(await page.getByRole("heading", { name: "Beta" }).count(), 1);
+});
+
+test("A missing history entry needs direct expiry evidence before Chrome removes drafts", async t => {
+  const { browser, panelUrl } = await launchExtension(t);
+  const id = crypto.randomUUID();
+  const prefix = endpoint + "/" + id + "/conversation/1/";
+  const checks: string[] = [];
+  await browser.route(endpoint + "/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/health") return route.fulfill({ json: { version: 1, mode: "local", deploymentId: id,
+      capabilities: ["health", "interview", "letter"] } });
+    if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
+    if (path === "/v1/chats") return route.fulfill({ json: [] });
+    if (path.startsWith("/v1/chats/")) {
+      const chatId = path.split("/").at(-1)!;
+      checks.push(chatId);
+      if (chatId === "offline") return route.abort();
+      if (chatId === "expired") return route.fulfill({ status: 410, json: { error: "expired" } });
+      if (chatId === "gone") return route.fulfill({ status: 404, json: { error: "unknown" } });
+      return route.fulfill({ json: { revision: 1, messages: [], expires: Date.now() + 86400000 } });
+    }
+    return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
+  });
+  const page = await browser.newPage();
+  await page.goto(panelUrl);
+  await page.evaluate(async ({ id, endpoint, prefix }) => {
+    await chrome.storage.local.set({ [endpoint + "/selected"]: id, [endpoint + "/" + id]: "b".repeat(96),
+      ["last-chat/" + id]: "renewed" });
+    await chrome.storage.session.set({ [prefix + "renewed"]: { text: "Черновик" },
+      [prefix + "offline"]: { text: "Черновик" }, [prefix + "gone"]: { text: "Черновик" },
+      [prefix + "expired/letter"]: { text: "Письмо" } });
+  }, { id, endpoint, prefix });
+  await page.reload();
+  await page.getByLabel("Описание вакансии").fill("Тест");
+  const result = await page.evaluate(async id => ({
+    session: await chrome.storage.session.get(null),
+    last: (await chrome.storage.local.get("last-chat/" + id))["last-chat/" + id],
+  }), id);
+  assert.deepEqual(checks.sort(), ["expired", "gone", "offline", "renewed"]);
+  assert.equal(result.last, "renewed");
+  assert.deepEqual(result.session, { [prefix + "renewed"]: { text: "Черновик" }, [prefix + "offline"]: { text: "Черновик" } });
+});
+
 test("Only confirmed deletion clears the selected deployment on this and another device", async t => {
   const id = crypto.randomUUID();
   const other = crypto.randomUUID();
@@ -309,9 +399,14 @@ test("Only confirmed deletion clears the selected deployment on this and another
   let offline = false;
   let revoked = false;
   let deletions = 0;
+  let hold = false;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
   async function connect(token: string) {
     const { browser, panelUrl } = await launchExtension(t);
-    await browser.route(endpoint + "/**", route => {
+    await browser.route(endpoint + "/**", async route => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (offline) return route.abort();
@@ -331,6 +426,10 @@ test("Only confirmed deletion clears the selected deployment on this and another
       }
       if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
       if (path === "/v1/chats") return route.fulfill({ json: [] });
+      if (hold && path === "/v1/applicant") {
+        started();
+        await pending;
+      }
       return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
     });
     const page = await browser.newPage();
@@ -358,10 +457,10 @@ test("Only confirmed deletion clears the selected deployment on this and another
       await new Promise<void>(resolve => { tx.oncomplete = () => resolve(); });
       db.close();
     }, { id, other, endpoint });
-    return page;
+    return { page, browser, panelUrl };
   }
-  const first = await connect("b".repeat(96));
-  const second = await connect("c".repeat(96));
+  const { page: first, browser, panelUrl } = await connect("b".repeat(96));
+  const { page: second } = await connect("c".repeat(96));
   const remove = first.getByRole("button", { name: "Удалить мои данные", exact: true });
   await remove.click();
   await first.getByText(/экспорт.*провайдер.*другие развёртывания.*AWS/i).waitFor();
@@ -376,9 +475,19 @@ test("Only confirmed deletion clears the selected deployment on this and another
   await second.getByText(/Сервер недоступен/).waitFor();
   assert.equal(await second.evaluate(async key => (await chrome.storage.local.get(key))[key], endpoint + "/" + id), "c".repeat(96));
   offline = false;
+  hold = true;
+  const stale = await browser.newPage();
+  await stale.goto(panelUrl);
+  await waiting;
   await remove.click();
   await first.getByRole("button", { name: "Подтвердить удаление" }).click();
   await first.getByText(/Данные удалены/).waitFor();
+  await stale.getByText(/Подключите устройство заново/).waitFor();
+  const response = stale.waitForResponse(item => item.url().endsWith("/v1/applicant"));
+  release();
+  await response;
+  await stale.waitForLoadState();
+  assert.equal(await stale.getByLabel("Личные инструкции").count(), 0);
   assert.equal(deletions, 1);
   await second.reload();
   await second.getByText(/Данные удалены/).waitFor();

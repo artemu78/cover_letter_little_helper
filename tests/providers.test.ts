@@ -7,10 +7,11 @@ import {
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { launchExtension } from "./browser.ts";
-import { endpoint } from "../packages/contracts/health.ts";
+import { endpoint, isDeploymentId } from "../packages/contracts/health.ts";
 
 process.env.DYNAMODB_ENDPOINT = "http://dynamodb:8000";
 const { handler } = await import("../packages/backend/handler.ts");
+const { maintain } = await import("../packages/backend/retention.ts");
 const deploymentId = crypto.randomUUID();
 const token = "b".repeat(96);
 const headers = { "X-Deployment-Id": deploymentId, Authorization: "Bearer " + token };
@@ -101,8 +102,9 @@ function services(t: TestContext, response: (url: string) => Response | Promise<
       const expected = values?.[":revision"]?.N;
       const stale = expected !== undefined && current?.revision?.N !== expected;
       const expired = values?.[":now"] && Number(current?.expires.N) <= Number(values[":now"].N);
-      const inactive = name === "local" && (current?.id.S !== values?.[":id"].S ||
-        !!current?.purging?.BOOL !== !!values?.[":yes"]?.BOOL);
+      const inactive = name === "local" && (condition?.ConditionExpression?.includes("purging = :id")
+        ? current?.purging?.S !== values?.[":id"].S || !!current?.id
+        : current?.id?.S !== values?.[":id"].S || !!current?.purging);
       const revoked = name?.startsWith("device#") && !current;
       if (stale || inactive || revoked || (expired && !condition?.ConditionExpression?.includes("<="))) {
         const reasons = command.input.TransactItems!.map((_, i) => ({ Code: i === index ? "ConditionalCheckFailed" : "None" }));
@@ -118,7 +120,7 @@ function services(t: TestContext, response: (url: string) => Response | Promise<
         assert.ok(Buffer.byteLength(JSON.stringify(Put.Item)) < 400 * 1024, "DynamoDB item exceeds 400 KiB");
         records.set(Put.Item!.name.S!, Put.Item!);
       }
-      if (Update?.Key!.name.S === "local") records.get("local")!.purging = { BOOL: true };
+      if (Update?.Key!.name.S === "local") records.set("local", { purging: Update.ExpressionAttributeValues![":id"] });
       else if (Update?.ExpressionAttributeValues?.[":key"]) {
         records.get(Update.Key!.name.S!)!.reviewKey ??= Update.ExpressionAttributeValues[":key"];
       } else if (Update) records.set(Update.Key!.name.S!, {
@@ -1535,19 +1537,21 @@ test("Confirmed deletion revokes both devices, removes records and rejects a lat
 
 test("A restart completes an interrupted purge before exposing a deletion receipt", async t => {
   let interrupted = true;
+  let records!: Map<string, Record<string, AttributeValue>>;
   services(t, stream, true, [], items => {
     if (interrupted && items?.some(item => item.Delete)) {
       interrupted = false;
       throw new Error("Interrupted cleanup");
     }
-  });
+  }, stored => { records = stored; });
   const remove = await handler({ httpMethod: "DELETE", path: "/v1/applicant", headers,
     body: JSON.stringify({ confirm: true, deploymentId }) });
   assert.equal(remove.statusCode, 503);
   const health = () => handler({ httpMethod: "GET", path: "/health", headers: { "X-Deployment-Id": deploymentId } });
   assert.equal((await health()).statusCode, 503);
   assert.equal((await handler({ httpMethod: "GET", headers, path: "/v1/profile" })).statusCode, 503);
-  assert.equal((await handler({ httpMethod: "POST", path: "/maintenance", headers: {} })).statusCode, 200);
+  assert.equal(isDeploymentId(records.get("local")?.id?.S), false);
+  await maintain();
   assert.equal(JSON.parse((await health()).body).deleted, true);
 });
 
@@ -1569,7 +1573,7 @@ test("A sweep rechecks the deadline and revision after another device extends th
     await request(chat + "/letter", { expectedRevision: saved.revision, text: "Новая версия" }, "PATCH");
     clock.mock.mockImplementation(() => saved.expires);
   };
-  assert.equal((await handler({ httpMethod: "POST", path: "/maintenance", headers: {} })).statusCode, 200);
+  await maintain();
   const current = await read();
   assert.equal(current.letter.text, "Новая версия");
   assert.equal(current.expires, saved.expires - 1 + 86400000);
@@ -1594,8 +1598,7 @@ test("Restart sweeps expired chats and operation records while preserving the li
   const edit = await handler({ httpMethod: "PATCH", headers, path: "/v1/" + old.chat + "/letter",
     body: JSON.stringify({ expectedRevision: saved.revision, text: "Поздняя правка" }) });
   assert.equal(edit.statusCode, 410);
-  const sweep = await handler({ httpMethod: "POST", path: "/maintenance", headers: {} });
-  assert.equal(sweep.statusCode, 200);
+  await maintain();
   assert.equal([...records.keys()].some(key => key.includes(old.chat.slice(6))), false);
   const replay = await handler({ httpMethod: "POST", headers: { ...headers, "X-Provider-Key": "example-key" },
     path: "/v1/" + old.chat + "/turns", body: JSON.stringify(saved.turn) });
