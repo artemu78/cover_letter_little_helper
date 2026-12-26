@@ -214,10 +214,13 @@ function completed(provider: Provider, ended: boolean, finish?: string) {
 }
 
 interface Context {
+  cvAnalysis?: boolean;
   limits?: Limits;
   compact?: () => Message[];
 }
 
+// Conservative estimate for models without a tokenizer. Count UTF-8 bytes
+// and message framing separately from the fixed request overhead.
 const overhead = 256;
 const estimate = (system: string, messages: Message[]) =>
   Buffer.byteLength(system) + messages.reduce((total, message) => total + Buffer.byteLength(message.text) + 16, 0);
@@ -228,7 +231,7 @@ function contextError(limits: Limits, budget: number, input: number) {
   const cap = inputLimit ? " Лимит входа " + inputLimit + " токенов." : "";
   const output = limits.outputLimit ? " Лимит ответа " + limits.outputLimit + " токенов." : "";
   const notice = window + cap + output + " Резерв на ответ " + budget + " токенов. По оценке нужно " +
-    (input + overhead + budget) + " токенов с учётом ответа и служебных данных. Выберите модель с большим контекстом.";
+    (input + overhead + budget) + " токенов с учётом ответа и служебных данных. Оценка по размеру текста в байтах. Выберите модель с большим контекстом.";
   return new ProviderFailure("context", notice);
 }
 
@@ -250,17 +253,16 @@ async function prepare(system: string, messages: Message[], context: Context, em
   return { messages, budget, input };
 }
 
-export async function complete(selection: Selection, key: string, messages: Message[], instructions: string, emit: Emit,
-  prompt?: string, context: Context = {}) {
-  const system = prompt ?? instructions;
-  const prepared = prompt ? { messages, budget: 8192, input: 0 } : await prepare(system, messages, context, emit);
+export async function complete(selection: Selection, key: string, messages: Message[], system: string, emit: Emit,
+  context: Context = {}) {
+  const prepared = context.cvAnalysis ? { messages, budget: 8192, input: 0 } : await prepare(system, messages, context, emit);
   const { path, body } = generation(selection, prepared.messages, system, prepared.budget);
   let response;
   try {
     response = await request(selection.provider, key, path, body);
   } catch (error) {
     await emit({ type: "usage", usage: {} });
-    if (error instanceof ProviderFailure && error.failure === "context" && !prompt) {
+    if (error instanceof ProviderFailure && error.failure === "context" && !context.cvAnalysis) {
       throw contextError(context.limits ?? {}, prepared.budget, prepared.input);
     }
     throw error;
@@ -282,7 +284,7 @@ export async function complete(selection: Selection, key: string, messages: Mess
       ended = update.ended ?? ended;
       usage = { ...usage, ...update.usage };
       if (!update.delta) continue;
-      if (typeof update.delta !== "string" || text.length + update.delta.length > (prompt ? 500000 : 16000)) {
+      if (typeof update.delta !== "string" || text.length + update.delta.length > (context.cvAnalysis ? 500000 : 16000)) {
         throw new ProviderFailure("incomplete");
       }
       text += update.delta;

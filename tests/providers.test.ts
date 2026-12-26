@@ -270,10 +270,12 @@ test("A failed revision is superseded by a saved edit, even after an interrupted
   assert.equal(result.statusCode, 503);
   const failed = await read();
   assert.equal(failed.events.at(-1).uncertain, true);
+  assert.deepEqual(failed.usage, { input: 10, output: 3, cached: 2, incomplete: ["input", "output", "cached"] });
   const edit = { expectedRevision: failed.revision, text: "My edit" };
   const saved = await request(chat + "/letter", edit, "PATCH");
   assert.equal(saved.active, undefined);
   assert.equal(saved.latest, undefined);
+  assert.deepEqual(saved.usage, failed.usage);
   assert.equal((await read()).letter.text, edit.text);
   assert.equal((await read()).events, undefined);
 });
@@ -771,6 +773,9 @@ test("A failed draft retains answers and a failed extraction retries without red
   assert.equal(saved.merges.length, 1);
   assert.equal((await request("profile")).version, 1);
   const retry = { action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision, selection };
+  await assert.rejects(request(chat + "/decisions", {
+    ...retry, selection: { provider: "openai", model: "example-key" },
+  }), /conflict/);
   const restored = await request(chat + "/decisions", retry);
   assert.deepEqual(restored.letter, saved.letter);
   assert.deepEqual(restored.messages, saved.messages);
@@ -808,6 +813,44 @@ test("A private linked fact blocks indirect disclosure through a story and an ea
   assert.deepEqual(context.answers, []);
   assert.equal(context.previous, undefined);
   assert.deepEqual(revision.letter, saved.letter);
+});
+
+test("A failed extraction during a running revision preserves the revision and usage", async t => {
+  const replies = [
+    { requirement: "SQL", question: "What did you build?" },
+    { done: true, resolved: "SQL" }, { letter: "I built SQL reports." },
+    { facts: "invalid" }, { letter: "Interested in the Engineer role." },
+  ];
+  let releaseLearning!: () => void;
+  const learning = new Promise<void>(resolve => { releaseLearning = resolve; });
+  let releaseRevision!: () => void;
+  const revision = new Promise<void>(resolve => { releaseRevision = resolve; });
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  services(t, async url => {
+    const reply = replies.shift();
+    if (reply && "facts" in reply) {
+      started();
+      await learning;
+    } else if (!replies.length) {
+      releaseLearning();
+      await revision;
+    }
+    return stream(url, JSON.stringify(reply));
+  });
+  const { send, read } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  await send("Начать интервью");
+  const pending = send("I built SQL reports.");
+  await ready;
+  const revising = send("Make shorter");
+  await pending;
+  releaseRevision();
+  await revising;
+  const saved = await read();
+  assert.equal(saved.letter.text, "Interested in the Engineer role.");
+  assert.equal(saved.merges.length, 1);
+  assert.equal(saved.merges[0].lease, undefined);
+  assert.equal(saved.usage.input, 50);
 });
 
 test("A revision during learning keeps both calls' usage and the pending evidence", async t => {
@@ -870,6 +913,29 @@ test("A profile write failure preserves the letter and retries the validated bat
   assert.equal(calls.length, 4);
   await assert.rejects(request(chat + "/decisions", retry), /conflict/);
   assert.equal((await request("profile")).version, 2);
+});
+
+test("A failed extraction retains the correction baseline across model changes", async t => {
+  const replies = [
+    { requirement: "Role", question: "Which role did you hold?" },
+    { done: true, resolved: "Role" }, { letter: "I am applying for the Engineer role." },
+    { facts: "invalid" },
+    { facts: [{ answer: 2, kind: "role", value: "Архитектор", existingId: "dev", change: "correction",
+      sensitive: false, negative: false }] },
+  ];
+  services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("Role");
+  await send("Начать интервью");
+  const saved = await send("Уточняю, я Архитектор");
+  const profile = await request("profile");
+  profile.facts[0].value = "Тимлид";
+  await request("profile", profile, "PATCH");
+  const result = await request(chat + "/decisions", {
+    action: "retry", id: saved.letter.operationId, expectedRevision: saved.revision,
+    selection: { provider: "openai", model: "larger" },
+  });
+  assert.equal((await request("profile")).facts[0].value, "Тимлид");
+  assert.equal(result.reviews[0].conflict, true);
 });
 
 test("A correction during drafting preserves other edits and asks before overwriting a changed role", async t => {
@@ -988,6 +1054,17 @@ test("A partial reference to a private fact is blocked before streaming", async 
   const saved = await send("Сгенерировать сейчас");
   assert.equal(saved.events.at(-1).type, "error");
   assert.equal(saved.letter, undefined);
+});
+
+test("A draft retains the employer question that gives a short answer its meaning", async t => {
+  const replies = [{ done: true }, { question: "When can you start?" }, { letter: "I can start on Monday." }, { facts: [] }];
+  const calls = services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const { send } = await letterApi({ provider: "openai", model: "example" })("Include your start date");
+  await send("Начать интервью");
+  await send("Monday");
+  const input = await calls[2].text();
+  assert.match(input, /When can you start\?/);
+  assert.match(input, /Monday/);
 });
 
 test("Generate now skips the outstanding employer question without treating the command as evidence", async t => {

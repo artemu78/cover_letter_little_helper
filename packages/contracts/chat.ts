@@ -2,6 +2,7 @@ import type { Limits, Selection, Usage } from "./providers.ts";
 import type { Fact } from "./profile.ts";
 
 export interface Answer {
+  question?: string;
   index: number;
   at: number;
   requirement?: string;
@@ -18,6 +19,7 @@ export interface Candidate {
 }
 
 export interface Merge {
+  profileVersion?: number;
   limits?: Limits;
   notice?: string;
   letter: string;

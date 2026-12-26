@@ -53,7 +53,7 @@ function proposals(candidates: Candidate[], profile: Profile) {
 
 export async function analyze(profile: Profile, text: string, selection: Selection, key: string) {
   const input = JSON.stringify({ cv: text, facts: profile.facts, stories: profile.stories });
-  const result = await complete(selection, key, [{ role: "applicant", text: input }], "", async () => {}, prompt);
+  const result = await complete(selection, key, [{ role: "applicant", text: input }], prompt, async () => {}, { cvAnalysis: true });
   const json = result.trim().replace(/^\x60\x60\x60(?:json)?\s*/i, "");
   const data = JSON.parse(json.endsWith("```") ? json.slice(0, -3) : json);
   if (JSON.stringify(data).includes(key)) throw new Error("Invalid CV");

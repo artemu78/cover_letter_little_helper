@@ -59,6 +59,13 @@ function addUsage(chat: Chat, update: Update) {
   }
 }
 
+function accountUsage(chat: Chat, op: Operation) {
+  if (!op.turn.selection) return;
+  const events = op.events.filter(event => event.type === "usage");
+  for (const event of events) addUsage(chat, event);
+  if (!terminal(op) && !events.length) addUsage(chat, { type: "usage" });
+}
+
 function validLanguages(value?: LanguageChoices) {
   return value && typeof value === "object" && Object.keys(value).length === 2 &&
     typeof value.interview === "string" && Object.hasOwn(languages, value.interview) &&
@@ -94,6 +101,7 @@ const uncertain = { type: "error", uncertain: true } as const;
 function replay(chat: Chat, op: Operation, turn: Turn | undefined, chatId: string) {
   if (turn && JSON.stringify(op.turn) !== JSON.stringify(turn)) return conflict;
   if (!terminal(op) && op.lease <= Date.now()) {
+    if (chat.active === op.turn.operationId) accountUsage(chat, op);
     op.events.push({ chatId, operationId: op.turn.operationId, sequence: op.events.length, ...uncertain });
   }
   if (turn) return { status: terminal(op) ? 200 : 202, data: op.events };
@@ -218,6 +226,7 @@ export async function editLetter(session: Session, chatId: string, body: unknown
     ...chat, letter: { ...chat.letter, text: edit.text }, revision: chat.revision + 1, expires: Date.now() + 86400000,
   };
   if (operation) {
+    if (!terminal(operation)) accountUsage(updated, operation);
     delete updated.active;
     delete updated.latest;
   }
@@ -268,6 +277,7 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
   // Finishing an interview can require a second call to draft the letter.
   const budget = chat.vacancy && turn.selection ? 2 * providerTimeout + 6000 : 15000;
   const prior = turn.retryOf && await readOperation(chatId, turn.retryOf);
+  if (prior && !terminal(prior)) accountUsage(chat, prior);
   const op: Operation = {
     turn, attempt, started: now, answeredAt: prior ? prior.answeredAt ?? prior.started ?? now : now, lease: now + budget,
     events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
@@ -282,9 +292,43 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
   return op;
 }
 
+// Learning from a preceding letter can commit while a revision is streaming.
+// Only the active operation may apply its result to that newer chat revision.
+async function finishTurn(chatId: string, initial: Chat, output: Chat, op: Operation,
+  writes: TransactWriteItem[], profileVersion?: number) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await loadChat(chatId);
+    if (!("chat" in result) || result.chat.active !== op.turn.operationId) throw new Error("Superseded turn");
+    const current = result.chat;
+    const success = op.events.at(-1)?.type === "done";
+    const updated = structuredClone(success ? output : current);
+    if (success) {
+      Object.assign(updated, {
+        usage: current.usage, merges: current.merges, reviews: current.reviews, links: current.links,
+        revision: current.revision + 1,
+      });
+      delete updated.active;
+      markMerge(updated, initial, op.turn, Date.now() + providerTimeout + 2000, profileVersion);
+    }
+    accountUsage(updated, op);
+    const items = [...writes, ...putChat(chatId, updated, current.revision, chunks(current).length)];
+    try {
+      await db.send(new TransactWriteItemsCommand({ TransactItems: items }));
+      return updated;
+    } catch (error) {
+      if (!concurrentWrite(error)) throw error;
+    }
+  }
+  throw new Error("Concurrent update");
+}
+
+function concurrentWrite(error: unknown) {
+  return error instanceof TransactionCanceledException && error.CancellationReasons?.[0]?.Code !== "ConditionalCheckFailed";
+}
+
 async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, profile?: Profile, providerKey?: string) {
   const { turn } = op;
-  const previousParts = chunks(chat).length;
+  const initial = chat;
   async function emit(update: Update) {
     const sequence = op.events.length;
     if (Date.now() >= op.lease) throw new Error("Expired lease");
@@ -295,10 +339,11 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
       { Put: { TableName, Item: operationItem(chatId, next), ConditionExpression: "#count = :count",
         ExpressionAttributeNames: { "#count": "count" }, ExpressionAttributeValues: { ":count": { N: String(sequence) } } } },
     ];
-    // Commit the final event and any chat changes together, including usage on failure.
-    if (update.type === "done") writes.push(...putChat(chatId, chat, chat.revision - 1, previousParts));
-    if (update.type === "error" && turn.selection) writes.push(...putChat(chatId, chat, chat.revision, previousParts));
-    await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
+    if (update.type === "done" || update.type === "error") {
+      chat = await finishTurn(chatId, initial, chat, next, writes, profile?.version);
+    } else {
+      await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
+    }
     op.events = next.events;
   }
 
@@ -312,7 +357,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
     });
-    return complete(turn.selection, providerKey!, messages, legacyPrompt + "\n" + instructions, emit, undefined, {
+    return complete(turn.selection, providerKey!, messages, legacyPrompt + "\n" + instructions, emit, {
       limits: turn.limits, compact: () => summarize(messages),
     });
   };
@@ -320,18 +365,9 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
     next.messages = output.messages;
-    markMerge(next, chat, turn, Date.now() + providerTimeout + 2000);
     chat = next;
   } catch (error) {
     failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure, notice: error.notice } : uncertain;
-  }
-  if (turn.selection) {
-    const usage = op.events.filter(event => event.type === "usage");
-    for (const event of usage) addUsage(chat, event);
-  }
-  if (!failure) {
-    delete chat.active;
-    chat.revision++;
   }
   await emit(failure ?? { type: "done" });
   const batch = chat.merges?.at(-1);
@@ -393,19 +429,13 @@ async function saveLearning(session: Session, chatId: string, before: Chat, next
 // Rebase validated candidates and the usage for this call together. The batch
 // lease prevents a late completion from applying twice after a retry.
 async function commitLearning(session: Session, chatId: string, batch: Merge, usage: Update[],
-  candidates: NonNullable<Merge["candidates"]>, deadline: number) {
+  candidates: NonNullable<Merge["candidates"]>) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const result = await loadChat(chatId);
     if (!("chat" in result)) return;
     const { chat } = result;
     const pending = chat.merges?.find(item => item.letter === batch.letter);
     if (!pending || pending.lease !== batch.lease) return;
-    if (chat.active && running(await readOperation(chatId, chat.active), Date.now())) {
-      if (Date.now() >= deadline) throw new Error("Concurrent turn");
-      await delay(100);
-      attempt--;
-      continue;
-    }
     const profile = await readProfile(session);
     const next = structuredClone(chat);
     next.merges = next.merges!.filter(item => item.letter !== batch.letter);
@@ -415,7 +445,7 @@ async function commitLearning(session: Session, chatId: string, batch: Merge, us
       await saveLearning(session, chatId, chat, next, updated && { profile, updated });
       return;
     } catch (error) {
-      if (!(error instanceof TransactionCanceledException) || error.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed") throw error;
+      if (!concurrentWrite(error)) throw error;
     }
   }
   throw new Error("Concurrent update");
@@ -430,7 +460,7 @@ async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge
       const profile = startingProfile ?? await readProfile(session);
       candidates = await extract(chat, batch, profile, value => usage.push({ type: "usage", usage: value }), key);
     }
-    await commitLearning(session, chatId, batch, usage, candidates, deadline);
+    await commitLearning(session, chatId, batch, usage, candidates);
   } catch (error) {
     // The letter is already durable. Preserve validated candidates for a write-only retry.
     const result = await loadChat(chatId);
@@ -452,7 +482,7 @@ async function retryLearning(session: Session, chatId: string, chat: Chat, decis
   if (batch.selection && !batch.candidates) {
     if (!isProviderKey(key) || !isSelection(decision.selection) ||
         (decision.limits !== undefined && !isLimits(decision.limits)) ||
-        JSON.stringify(chat).includes(key)) return conflict;
+        decision.selection.model.includes(key) || JSON.stringify(chat).includes(key)) return conflict;
     if (!await hasConsent(session, decision.selection.provider)) return { status: 403, data: { error: "consentRequired" } };
   }
   const claimed = structuredClone(chat);

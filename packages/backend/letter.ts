@@ -5,7 +5,7 @@ import {
   generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn, type Preferences,
 } from "@helper/contracts";
 import { decodeReply, disclosesFact, interview, negative } from "./interview.ts";
-import { summarize } from "./context.ts";
+import { completeChat } from "./context.ts";
 import { ProviderFailure, complete, providerTimeout } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
@@ -178,6 +178,10 @@ async function draft(chat: Chat, profile: Profile, data: Evidence, instructions:
   const context = {
     vacancy: chat.vacancy, language: chat.languages!.letter, interviewLanguage: chat.languages!.interview,
     instructions, choice: chat.choice, early: chat.early, profile: profile.facts,
+    profileStories: profile.stories,
+    clarifications: chat.answers?.filter(answer => answer.question).map(answer => ({
+      question: answer.question, answer: chat.messages[answer.index].text,
+    })).filter(item => data.usable(item.answer) && data.usable(item.question!)),
     permitted: data.permitted, stories: data.stories, answers: data.answers, confirmedOutcomes: data.confirmedOutcomes,
     askFirst: data.available.map(fact => fact.id),
     revision: chat.revisionRequest, previous: chat.letter && data.usable(chat.letter.text) ? chat.letter.text : undefined,
@@ -186,11 +190,7 @@ async function draft(chat: Chat, profile: Profile, data: Evidence, instructions:
   // previous letter already have dedicated fields in the structured prompt.
   const history = chat.letter ? chat.messages.slice(0, -2).map(message =>
     data.usable(message.text) ? message : { ...message, text: "[Скрыто]" }) : [];
-  const fixed = { role: "applicant" as const, text: JSON.stringify(context) };
-  const raw = await complete(turn.selection, key!, [...history, fixed],
-    prompt, async event => {
-      if (event.type !== "delta") await emit(event);
-    }, undefined, { limits: turn.limits, compact: () => [...summarize(history, chat.answers, chat.letterIndices), fixed] });
+  const raw = await completeChat(turn, key!, prompt, emit, chat, context, history);
   return decodeReply(raw, key!) as Reply;
 }
 
@@ -239,7 +239,8 @@ export async function respond(chat: Chat, turn: Turn, profile: Profile, preferen
   }
   if (chat.decision?.kind === "question" && turn.text.trim() !== generateNow) {
     chat.answers ??= [];
-    chat.answers.push({ index: chat.messages.length - 1, at: answeredAt, negative: negative(turn.text.trim()) });
+    chat.answers.push({ index: chat.messages.length - 1, at: answeredAt, negative: negative(turn.text.trim()),
+      question: chat.messages.at(-2)?.text });
   }
   applyDecision(chat, turn, version);
   delete chat.interview.current;

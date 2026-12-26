@@ -1,4 +1,16 @@
-import type { Answer, Message } from "@helper/contracts";
+import type { Answer, Chat, Message, Turn } from "@helper/contracts";
+import { complete } from "./providers.ts";
+
+export function completeChat(turn: Turn, key: string, prompt: string, emit: Parameters<typeof complete>[4],
+  chat: Chat, context: object, history = chat.messages) {
+  const fixed = { role: "applicant" as const, text: JSON.stringify(context) };
+  return complete(turn.selection!, key, [...history, fixed], prompt, async event => {
+    if (event.type !== "delta") await emit(event);
+  }, {
+    limits: turn.limits,
+    compact: () => [...summarize(history, chat.answers, chat.letterIndices), fixed],
+  });
+}
 
 // The last two exchanges include the open question and current answer.
 // Keep applicant wording verbatim and use the recorded requirement for resolved questions.
