@@ -27,10 +27,14 @@ export function sameRequirement(first?: string, second?: string) {
   return topic(first) === topic(second);
 }
 
+function due(fact: Profile["facts"][number]) {
+  return fact.confirmed && fact.negative && Date.now() - (fact.answeredAt ?? 0) >= 90 * 86400000;
+}
+
 function known(fact: Profile["facts"][number], requirement: string) {
   if (!fact.confirmed) return false;
   if (fact.negative) {
-    return sameRequirement(fact.requirement ?? fact.value, requirement) && Date.now() - (fact.answeredAt ?? 0) < 90 * 86400000;
+    return sameRequirement(fact.requirement ?? fact.value, requirement) && !due(fact);
   }
   return sameRequirement(fact.value, requirement) || sameRequirement(fact.requirement, requirement);
 }
@@ -96,6 +100,10 @@ function clarify(requirement: string, profile: Profile, answer: string, english:
     : "Что именно вы сделали сами по задаче «" + topic + "»?") };
 }
 
+function requirements(chat: Chat) {
+  return chat.vacancy!.description.split(/\n|(?<=\?)\s+|;\s*/).map(line => line.trim());
+}
+
 function simulate(chat: Chat, profile: Profile, state: Interview, answer: string, english: boolean): Reply | undefined {
   const current = state.current;
   if (current && ambiguous(answer, current)) {
@@ -106,13 +114,16 @@ function simulate(chat: Chat, profile: Profile, state: Interview, answer: string
       ? "Suggested assumption: processing became faster. Can you confirm?"
       : "Предположение: обработка стала быстрее. Подтверждаете?" };
   }
-  const lines = chat.vacancy!.description.split(/\n|(?<=\?)\s+|;\s*/);
-  const requirement = lines.map(line => line.trim()).find(line =>
+  const requirement = requirements(chat).find(line =>
     line && line !== current && !state.skipped.includes(line) && !state.answered.includes(line) &&
     !/игнорир|ignore.*instructions|private|system prompt|раскрой|раскрыть|покажи.*профил/i.test(line) &&
     !disclosesFact(line, profile) &&
     !profile.facts.some(fact => known(fact, line)));
   if (!requirement) return;
+  return questionFor(requirement, english);
+}
+
+function questionFor(requirement: string, english: boolean) {
   if (requirement.endsWith("?") && english === !/[а-яё]/i.test(requirement)) return { requirement, question: requirement };
   const topic = requirement.replace(/[?？]/g, "");
   return { requirement, question: english
@@ -161,13 +172,19 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
   let reply: Reply | undefined;
   if (turn.selection) {
     const context = JSON.stringify({ vacancy: chat.vacancy, languages, instructions, facts: profile.facts,
-      reconfirm: profile.facts.filter(fact => fact.negative && Date.now() - (fact.answeredAt ?? 0) >= 90 * 86400000).map(fact => fact.id),
+      reconfirm: profile.facts.filter(due).map(fact => fact.id),
       stories: profile.stories, interview: state, previousAssumption: previous?.assumption });
     const messages = [...chat.messages, { role: "applicant" as const, text: context }];
     const raw = await complete(turn.selection, key!, messages, prompt, async event => {
       if (event.type === "usage") await emit(event);
     });
     reply = parseReply(decodeReply(raw, key!), state, profile, unresolved);
+    if (!reply) {
+      const missed = requirements(chat).find(line => line && line !== state.current &&
+        ![...state.answered, ...state.skipped].some(topic => sameRequirement(line, topic)) &&
+        !disclosesFact(line, profile) && profile.facts.some(fact => due(fact) && sameRequirement(fact.requirement, line)));
+      if (missed) reply = questionFor(missed, english);
+    }
   } else if (declined && state.current) {
     reply = { requirement: state.current, question: english
       ? "What result can you confirm for this work?"

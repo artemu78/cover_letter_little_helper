@@ -728,13 +728,79 @@ test("A concurrent correction requires clarification before replacing the curren
   });
   const { send, request, chat } = await letterApi({ provider: "openai", model: "example" })("Role");
   await send("Начать интервью");
-  const saved = await send("Архитектор");
+  const saved = await send("Уточняю, я Архитектор");
   assert.equal((await request("profile")).facts[0].value, "Тимлид");
   const review = saved.reviews[0];
   assert.equal(review.target.value, "Тимлид");
   assert.equal(review.conflict, true);
   await request(chat + "/decisions", { action: "replace", id: review.fact.id, expectedRevision: saved.revision });
   assert.equal((await request("profile")).facts[0].value, "Архитектор");
+});
+
+test("A provider cannot skip a due negative answer or repeat an early one", async t => {
+  const start = 1700000000000;
+  let now = start + 89 * 86400000;
+  t.mock.method(Date, "now", () => now);
+  const replies = [
+    { requirement: "Docker", question: "Have you used Docker?" },
+    { done: true },
+    { requirement: "Docker", question: "Have you used Docker?" },
+  ];
+  services(t, url => stream(url, JSON.stringify(replies.shift())), true, [{
+    id: "gap", kind: "skill", negative: true, sensitive: true, confirmed: true, source: "interview",
+    value: "Нет", requirement: "Docker", answeredAt: start, disclosure: "Private",
+  }]);
+  const create = letterApi({ provider: "openai", model: "example" });
+  const early = await create("Docker");
+  assert.equal((await early.send("Начать интервью")).events.at(-1).type, "error");
+  now += 86400000;
+  const due = await create("Experience with Docker");
+  const asked = await due.send("Начать интервью");
+  assert.equal(asked.interview.current, "Experience with Docker");
+  assert.match(asked.messages.at(-1).text, /Docker/);
+});
+
+test("A layoff stays private and separate negative answers are keyed by requirement", async t => {
+  services(t);
+  const { send, request, chat } = await letterApi()("Docker\nSQL\nKafka");
+  await send("Начать интервью");
+  await send("I worked with Docker but was laid off");
+  await send("Нет");
+  let saved = await send("Нет");
+  assert.equal((await request("profile")).version, 1);
+  assert.equal(saved.reviews.length, 3);
+  for (const review of saved.reviews) {
+    saved = await request(chat + "/decisions", { action: "save", id: review.fact.id, expectedRevision: saved.revision });
+  }
+  const profile = await request("profile");
+  assert.deepEqual(profile.facts.slice(2).map((fact: { disclosure: string }) => fact.disclosure), ["Private", "Private", "Private"]);
+  assert.deepEqual(profile.facts.filter((fact: { negative: boolean }) => fact.negative)
+    .map((fact: { requirement: string }) => fact.requirement), ["SQL", "Kafka"]);
+});
+
+test("A provider cannot silently replace a role with two incompatible corrections", async t => {
+  const replies = [
+    { requirement: "Role", question: "Which role did you hold?" },
+    { done: true, resolved: "Role" }, { letter: "I am applying for the role." },
+    { facts: ["Architect", "Manager"].map(value => ({ answer: 2, kind: "role", value, existingId: "dev",
+      change: "correction", sensitive: false, negative: false })) },
+  ];
+  services(t, url => stream(url, JSON.stringify(replies.shift())));
+  const { send, request } = await letterApi({ provider: "openai", model: "example" })("Role");
+  await send("Начать интервью");
+  const saved = await send("Architect or Manager");
+  assert.equal((await request("profile")).facts[0].value, "Разработчик");
+  assert.equal(saved.reviews.length, 2);
+});
+
+test("A partial reference to a private fact is blocked before streaming", async t => {
+  services(t, url => stream(url, JSON.stringify({ letter: "I automated payroll." })), true, [
+    { id: "payroll", kind: "project", value: "payroll reconciliation", confirmed: true, disclosure: "Private", source: "cv" },
+  ]);
+  const { send } = await letterApi({ provider: "openai", model: "example" })("Engineering");
+  const saved = await send("Сгенерировать сейчас");
+  assert.equal(saved.events.at(-1).type, "error");
+  assert.equal(saved.letter, undefined);
 });
 
 test("Generate now skips the outstanding employer question without treating the command as evidence", async t => {

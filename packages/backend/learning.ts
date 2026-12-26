@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { kinds, validText, type Answer, type Candidate, type Chat, type Fact, type Merge, type Profile, type Usage } from "@helper/contracts";
 import { decodeReply, normalize, sameRequirement } from "./interview.ts";
-import { damaging, sensitive } from "./letter.ts";
+import { damaging, isAchievement, sensitive } from "./letter.ts";
 import { complete, ProviderFailure } from "./providers.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -18,8 +18,7 @@ export function markMerge(chat: Chat, previous: Chat, selection: Merge["selectio
 function simulate(text: string, answer: Answer): Fact["kind"] | undefined {
   if (answer.negative) return "skill";
   if (damaging(text) || sensitive.test(text)) return "achievement";
-  if (/^(?:я )?(?:разработал|написал|оптимизировал|внедрил|создал|настроил|автоматизировал|сократил|запустил|реализовал|провёл)\s/i.test(text) ||
-      /^I (?:built|implemented|optimized|created|automated|reduced|launched|developed|wrote)\s/i.test(text)) return "achievement";
+  if (isAchievement(text)) return "achievement";
   if (/^(?:я )?(?:работал[а]?|использовал[а]?|владею|знаю|умею)\s|^I (?:used|worked with|know)\s/i.test(text) ||
       normalize(text) === normalize(answer.requirement ?? "")) return "skill";
 }
@@ -72,7 +71,8 @@ function candidate(source: Source, proposal: Proposal, profile: Profile): Candid
     disclosure: restricted ? "Private" : "Public", answeredAt: source.at, requirement: source.requirement,
     negative, sensitive: restricted,
   };
-  return { answer: source.index, fact, target, conflict: !!target && change !== "correction" };
+  const correction = /(?:исправ|уточн|ошибся|ошиблась|на самом деле|correct(?:ion|ing)?|actually|I meant|instead of)/i.test(source.text);
+  return { answer: source.index, fact, target, conflict: !!target && (change !== "correction" || !correction) };
 }
 
 export async function extract(chat: Chat, batch: Merge, profile: Profile, usage: (usage?: Usage) => void, key?: string) {
@@ -92,18 +92,26 @@ export async function extract(chat: Chat, batch: Merge, profile: Profile, usage:
       candidates.push(candidate(source, { answer: source.index, kind: "skill", value: source.text }, profile));
     }
   }
+  for (const item of candidates) {
+    if (item.target && candidates.some(other => other.target?.id === item.target?.id && !sameFact(item.fact, other.fact))) {
+      item.conflict = true;
+    }
+  }
   return candidates;
+}
+
+function sameFact(old: Fact, fact: Fact) {
+  return old.kind === fact.kind && normalize(old.value) === normalize(fact.value) &&
+    !!old.negative === !!fact.negative && (!fact.negative || sameRequirement(old.requirement, fact.requirement));
 }
 
 function match(facts: Fact[], item: Candidate) {
   const { fact, target } = item;
-  const same = facts.find(old => old.kind === fact.kind && normalize(old.value) === normalize(fact.value) &&
-    old.roleId === target?.roleId && !!old.negative === !!fact.negative &&
-    (!fact.negative || sameRequirement(old.requirement, fact.requirement)));
+  const same = facts.find(old => old.roleId === target?.roleId && sameFact(old, fact));
   if (same) return same;
   if (target) return facts.find(old => old.id === target.id);
   if (!fact.requirement) return;
-  return facts.find(old => (old.negative || fact.negative) &&
+  return facts.find(old => (old.negative || fact.negative || (old.kind === fact.kind && fact.kind === "skill")) &&
     sameRequirement(old.requirement ?? old.value, fact.requirement));
 }
 
@@ -113,8 +121,7 @@ export function merge(chat: Chat, profile: Profile, candidates: Candidate[]) {
   for (const item of candidates) {
     const { fact, target } = item;
     const old = match(facts, item);
-    const same = !!old && normalize(old.value) === normalize(fact.value) && !!old.negative === !!fact.negative &&
-      (!fact.negative || sameRequirement(old.requirement, fact.requirement));
+    const same = !!old && sameFact(old, fact);
     const conflict = !!old && !same && (!target || JSON.stringify(old) !== JSON.stringify(target) || item.conflict);
     const linked = !!old && !same && profile.stories.some(story => story.factIds.includes(old.id));
     const reconfirm = same && fact.negative && (old.answeredAt ?? 0) < fact.answeredAt!;

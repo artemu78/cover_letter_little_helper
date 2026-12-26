@@ -11,7 +11,7 @@ const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
 type Emit = Parameters<typeof complete>[4];
 export const damaging = (text: string) =>
   /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|не удалось|не смог|не знаю|не имеет опыта/i.test(text) ||
-  /failed|fired|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
+  /failed|fired|laid off|layoff|made redundant|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
 export const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
 const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
@@ -49,6 +49,12 @@ function names(value: string) {
   }).map(word => word.toLowerCase());
 }
 
+function topics(value: string) {
+  const words = value.toLowerCase().match(/[\p{L}\d-]+/gu) ?? [];
+  return words.filter(word => word.length >= 5 &&
+    !/^(?:worked|built|created|developed|implemented|project|experience|reports|работал[а]?|проект|создал[а]?|разработал[а]?)$/.test(word));
+}
+
 function variants(name: string) {
   if (!/^[а-яё]{3,}$/i.test(name)) return [name];
   const stem = name.replace(/[аяь]$/i, "");
@@ -84,8 +90,11 @@ function evidence(chat: Chat, profile: Profile) {
     blockedText.push(text.toLowerCase());
   }
   const restrictedNames = new Set(restricted.flatMap(names).filter(name => !publicNames.has(name)).flatMap(variants));
+  const publicTopics = new Set(permitted.flatMap(fact => topics(fact.value)));
+  const restrictedTopics = new Set(restricted.flatMap(topics).filter(word => !publicTopics.has(word)));
   const safe = (text: string) => !damaging(text) && !negative(text) && !disclosesFact(text, profile, ids) &&
     !blockedText.some(value => text.toLowerCase().includes(value)) &&
+    !topics(text).some(word => restrictedTopics.has(word)) &&
     !text.toLowerCase().split(/[^\p{L}\d-]+/u).some(word => restrictedNames.has(word));
   const usable = (text: string) => safe(text) && !sensitive.test(text);
   const stories = profile.stories.filter(story => story.factIds.every(id => ids.has(id)) && usable(story.text));
@@ -138,13 +147,15 @@ function simulate(chat: Chat, data: Evidence, instructions: string): Reply {
   return { letter: [introduction, work].filter(Boolean).join(" ") };
 }
 
+export const isAchievement = (answer: string) =>
+  /^(?:я )?(?:разработал|написал|оптимизировал|внедрил|создал|настроил|автоматизировал|сократил|запустил|реализовал|провёл)\s/i.test(answer) ||
+  /^I (?:built|implemented|optimized|created|automated|reduced|launched|developed|wrote)\s/i.test(answer);
+
 function simulatedExperience(data: Evidence, description: string, useEnglish: boolean) {
   const achievement = data.permitted.find(fact => fact.kind === "achievement" &&
     fact.value.split(/\s+/).some(word => word.length > 2 && description.toLowerCase().includes(word.toLowerCase())));
   const role = data.permitted.find(fact => fact.kind === "role")?.value;
-  const experience = data.answers.find(answer =>
-    /^(?:я )?(?:разработал|написал|оптимизировал|внедрил|создал|настроил|автоматизировал|сократил|запустил|реализовал)\s/i.test(answer) ||
-    /^I (?:built|implemented|optimized|created|automated|reduced|launched|developed|wrote)\s/i.test(answer));
+  const experience = data.answers.find(isAchievement);
   let work = achievement?.value;
   if (work && useEnglish === /[а-яё]/i.test(work)) work = undefined;
   if (experience && useEnglish === !/[а-яё]/i.test(experience)) {

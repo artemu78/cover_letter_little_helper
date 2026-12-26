@@ -373,8 +373,11 @@ async function readOperation(chatId: string, id: string): Promise<Operation> {
   return JSON.parse(result.Responses![0].Item!.data.S!);
 }
 
-async function saveLearning(session: Session, chatId: string, before: Chat, next: Chat, profile?: Profile, updated?: Profile) {
-  const writes: TransactWriteItem[] | false = updated ? profileWrites(session, profile!, updated) : [{ ConditionCheck: session.access }];
+async function saveLearning(session: Session, chatId: string, before: Chat, next: Chat,
+  change?: { profile: Profile; updated: Profile }) {
+  const writes: TransactWriteItem[] | false = change
+    ? profileWrites(session, change.profile, change.updated)
+    : [{ ConditionCheck: session.access }];
   if (!writes) throw new Error("Profile too large");
   next.revision++;
   writes.push(...putChat(chatId, next, before.revision, chunks(before).length));
@@ -393,7 +396,7 @@ async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge
     const next = structuredClone(chat);
     next.merges = next.merges!.filter(item => item.letter !== batch.letter);
     const updated = merge(next, profile, candidates);
-    await saveLearning(session, chatId, chat, next, profile, updated);
+    await saveLearning(session, chatId, chat, next, updated && { profile, updated });
   } catch {
     // The letter is already durable. Preserve validated candidates for a write-only retry.
     const result = await loadChat(chatId);
@@ -448,7 +451,7 @@ export async function decide(session: Session, chatId: string, body: unknown, ke
   } else {
     const profile = await readProfile(session);
     const updated = merge(next, profile, [{ ...review, conflict: false, approved: true }]);
-    await saveLearning(session, chatId, chat, next, profile, updated);
+    await saveLearning(session, chatId, chat, next, updated && { profile, updated });
   }
   return restoreChat(chatId);
 }
