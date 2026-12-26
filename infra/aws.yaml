@@ -60,6 +60,8 @@ Resources:
       Role: !GetAtt RuntimeRole.Arn
       LoggingConfig:
         LogGroup: !Ref Logs
+        LogFormat: JSON
+        ApplicationLogLevel: ERROR
       Handler: cloud.api
       ReservedConcurrentExecutions: 4
       FunctionUrlConfig:
@@ -71,6 +73,8 @@ Resources:
       Role: !GetAtt RuntimeRole.Arn
       LoggingConfig:
         LogGroup: !Ref Logs
+        LogFormat: JSON
+        ApplicationLogLevel: ERROR
       Handler: cloud.maintain
       ReservedConcurrentExecutions: 1
       Events:

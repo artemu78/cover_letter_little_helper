@@ -6,6 +6,7 @@ import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { reportHttpFailure, reportTurnFailure } from "../packages/contracts/diagnostics.ts";
 import { requestLimit, profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
 import { decisionRoute, chatCollection, chatDetail, letterRoute, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
@@ -92,7 +93,10 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
   function send(events: Event[]) {
     if (response.destroyed) return;
     if (!sent) response.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
-    for (const event of events.slice(sent)) response.write(JSON.stringify(event) + "\n");
+    for (const event of events.slice(sent)) {
+      if (event.type === "error") reportTurnFailure(event.failure);
+      response.write(JSON.stringify(event) + "\n");
+    }
     sent = events.length;
   }
   const pollStatus = () => fetch(statusUrl, {
@@ -109,6 +113,12 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
     }
   }
   const reply = await finished;
+  // The finish listener covers failures sent as HTTP errors. After progress
+  // or a disconnect, only the upstream result can identify the failure.
+  if (!reply?.ok && (sent || response.destroyed)) {
+    if (reply) console.error({ operation: "turn", status: reply.status });
+    else console.error({ operation: "turn", failure: "transport" });
+  }
   if (response.destroyed) return;
   if (reply?.status === 202) {
     send(await reply.json() as Event[]);
@@ -116,7 +126,10 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
     while (!response.destroyed && Date.now() < deadline) {
       await delay(500);
       const poll = await pollStatus();
-      if (!poll.ok) break;
+      if (!poll.ok) {
+        console.error({ operation: "operation", status: poll.status });
+        break;
+      }
       const status = await poll.json() as Status;
       send(status.events);
       if (["done", "error"].includes(status.events.at(-1)!.type)) break;
@@ -135,6 +148,7 @@ const server = createServer({
   minVersion: "TLSv1.2",
 }, async (request, response) => {
   const path = samPath(request.method ?? "", request.url ?? "");
+  response.once("finish", () => reportHttpFailure(path ?? "", response.statusCode));
   if (!path || request.headers.host !== address.host) {
     response.writeHead(404).end();
     return;
@@ -149,7 +163,10 @@ const server = createServer({
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));
   } catch {
-    if (response.headersSent) response.destroy();
+    if (response.headersSent) {
+      console.error({ operation: "turn", failure: "transport" });
+      response.destroy();
+    }
     else response.writeHead(503).end();
   }
 });
@@ -202,12 +219,14 @@ probe.close();
 await once(probe, "close");
 
 compose("up");
+// SAM's access log contains raw paths, and its runtime can print request data.
+// Only the proxy's fixed diagnostic labels reach the terminal.
 const sam = spawn("sam", [
   "local", "start-api", "--template", "infra/template.yaml",
   "--host", samAddress.hostname, "--port", samAddress.port, "--container-host", samAddress.hostname,
   "--docker-network", "cover-letter-local", "--skip-pull-image",
   "--parameter-overrides", "Architecture=" + (process.arch === "arm64" ? "arm64" : "x86_64"),
-], { env, stdio: "inherit" });
+], { env, stdio: "ignore" });
 const stopped = once(sam, "exit");
 let stopping = false;
 const stop = () => {
@@ -236,10 +255,10 @@ try {
       const health = await readSamHealth();
       ready = true;
       timer = setTimeout(periodicMaintenance, 60000);
-      console.log(endpoint, "Идентификатор развёртывания", health.deploymentId);
+      console.log("Идентификатор развёртывания", health.deploymentId);
       break;
-    } catch (error) {
-      if (attempt >= 30) throw error;
+    } catch {
+      if (attempt >= 30) throw new Error("Local health check failed");
       await delay(1000);
     }
   }

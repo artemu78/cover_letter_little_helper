@@ -1,4 +1,5 @@
 import { db, deploymentState, owner } from "./database.ts";
+import { reportHttpFailure } from "../contracts/diagnostics.ts";
 import { deleted, erase } from "./retention.ts";
 import { authorize, redeem, writeChecks } from "./devices.ts";
 import { conversation, decide, editLetter, createChat, history, restoreChat } from "./conversation.ts";
@@ -152,7 +153,7 @@ function failure(error: unknown) {
   return reply(503, { error: "unavailable" });
 }
 
-export async function handler(event: Request) {
+async function processRequest(event: Request) {
   try {
     const { id, purging } = await deploymentState();
     if (purging) return reply(503, { error: "unavailable" });
@@ -171,4 +172,10 @@ export async function handler(event: Request) {
   } catch (error) {
     return failure(error);
   }
+}
+
+export async function handler(event: Request) {
+  const result = await processRequest(event);
+  reportHttpFailure(event.path, result.statusCode);
+  return result;
 }

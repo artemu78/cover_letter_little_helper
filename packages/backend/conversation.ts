@@ -14,6 +14,7 @@ import { extract, markMerge, merge } from "./learning.ts";
 import { complete, ProviderFailure, providerTimeout } from "./providers.ts";
 import { chunks, db, TableName } from "./database.ts";
 import { writeChecks, type authorize } from "./devices.ts";
+import { reportTurnFailure } from "../contracts/diagnostics.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
 type Update = Omit<Event, "chatId" | "operationId" | "sequence">;
@@ -383,6 +384,7 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     chat = next;
   } catch (error) {
     failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure, notice: error.notice } : uncertain;
+    reportTurnFailure(failure.failure);
   }
   await emit(failure ?? { type: "done" });
   const batch = chat.merges?.at(-1);
@@ -492,6 +494,7 @@ async function enrich(session: Session, chatId: string, chat: Chat, batch: Merge
     await commitLearning(session, chatId, batch, usage, candidates);
   } catch (error) {
     // The letter is already durable. Preserve validated candidates for a write-only retry.
+    console.error({ operation: "learning", failure: "retry" });
     const result = await loadChat(chatId);
     if (!("chat" in result)) return;
     const pending = structuredClone(result.chat);

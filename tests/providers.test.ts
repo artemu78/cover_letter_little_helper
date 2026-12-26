@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import {
   DynamoDBClient, ScanCommand, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
@@ -1355,6 +1357,102 @@ test("a long CV can be read intact after approval and subsequent edits", async t
   assert.equal(JSON.parse((await call("profile", "GET")).body).facts.at(-1).value, "Проект 59");
 });
 
+test("API diagnostics identify rejected requests and failed streams without applicant data", async t => {
+  const marker = "privateMarker";
+  const logs: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => logs.push(args));
+  const calls = services(t, () => new Response(
+    'data: {"choices":[{"delta":{"content":"privateMarkerReply"}}]}\n\n',
+    { headers: { "Content-Type": "text/event-stream" } },
+  ));
+  const event = {
+    httpMethod: "POST", path: "/v1/chats/privateMarker/turns",
+    headers: { ...headers, "X-Provider-Key": marker + "Key", Referer: "https://example.org/" + marker },
+    body: JSON.stringify({
+      action: "answer", operationId: marker + "Operation", expectedRevision: 0, text: marker + "Answer",
+      selection: { provider: "openai", model: marker + "Model" },
+    }),
+  };
+  const consent = { ...event, path: "/v1/providers/openai/consent", body: '{"approved":true}' };
+  assert.equal((await handler(consent)).statusCode, 200);
+  assert.equal((await handler({ ...event, body: marker })).statusCode, 400);
+  assert.equal((await handler({ ...event, path: "/" + marker })).statusCode, 404);
+  assert.equal((await handler({ ...event, headers: { ...event.headers, Authorization: "Bearer " + marker } })).statusCode, 401);
+  assert.equal(calls.length, 0);
+  const result = await handler(event);
+  assert.equal(result.statusCode, 200);
+  assert.equal(JSON.parse(result.body).at(-1).failure, "incomplete");
+  assert.equal(calls.length, 1);
+  assert.match(await calls[0].text(), /privateMarkerAnswer/);
+  assert.deepEqual(logs, [
+    [{ operation: "turn", status: 400 }],
+    [{ operation: "unknown", status: 404 }],
+    [{ operation: "turn", status: 401 }],
+    [{ operation: "turn", failure: "incomplete" }],
+  ]);
+});
+
+function inferenceRequest() {
+  return {
+    httpMethod: "POST", path: "/v1/chats/one/turns",
+    headers: { ...headers, "X-Provider-Key": "privateMarkerKey" },
+    body: JSON.stringify({
+      action: "answer", operationId: "first", expectedRevision: 0, text: "privateMarkerAnswer",
+      selection: { provider: "openai", model: "example" },
+    }),
+  };
+}
+
+test("revoked and foreign devices and untrusted provider destinations cannot start inference", async t => {
+  const calls = services(t, stream, true, [], undefined, records => {
+    records.set("device#" + "c".repeat(32), { deploymentId: { S: deploymentId }, generation: { S: "revoked" } });
+  });
+  const event = inferenceRequest();
+  assert.equal((await handler({ ...event, path: "/v1/providers/openai/consent", body: '{"approved":true}' })).statusCode, 200);
+  for (const invalid of ["c".repeat(96), token.slice(0, 32) + "d".repeat(64)]) {
+    const request = { ...event, headers: { ...event.headers, Authorization: "Bearer " + invalid } };
+    assert.equal((await handler(request)).statusCode, 401);
+    assert.equal((await handler({ ...request, path: "/v1/providers/openai/models" })).statusCode, 401);
+  }
+  assert.equal((await handler({ ...event, headers: { ...event.headers, "X-Deployment-Id": crypto.randomUUID() } })).statusCode, 401);
+  assert.equal((await handler({ ...event, path: "/v1/providers/attacker/models" })).statusCode, 404);
+  for (const selection of [
+    { provider: "https://attacker.invalid", model: "example" },
+    { provider: "gemini", model: "../other" },
+    { provider: "openai", model: "example", baseURL: "https://attacker.invalid" },
+  ]) {
+    const body = JSON.stringify({ ...JSON.parse(event.body), selection });
+    assert.equal((await handler({ ...event, body })).statusCode, 400);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await handler({ ...event, httpMethod: "GET", path: "/v1/chats/one/operations/first" })).statusCode, 404);
+});
+
+test("provider redirects cannot forward the selected key or prompt", async t => {
+  const paths: string[] = [];
+  const server = createServer((request, response) => {
+    paths.push(request.url!);
+    response.writeHead(307, { location: "/untrusted" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const fetch = globalThis.fetch;
+  const calls = services(t, () => {
+    // Preserve the actual fetch options and exercise redirect handling on loopback.
+    const request = calls.at(-1)!;
+    return fetch(new Request("http://127.0.0.1:" + address.port + "/provider", request));
+  });
+  const event = inferenceRequest();
+  await handler({ ...event, path: "/v1/providers/openai/consent", body: '{"approved":true}' });
+  const result = await handler(event);
+  assert.equal(JSON.parse(result.body).at(-1).type, "error");
+  assert.equal(calls[0].url, "https://api.openai.com/v1/chat/completions");
+  assert.deepEqual(paths, ["/provider"]);
+});
+
 test("the API refuses an unapproved provider before accepting a turn or calling the provider", async t => {
   const calls = services(t);
   const event = {
@@ -1432,6 +1530,7 @@ test("six providers stream into one chat, preserve history and report cumulative
     if (provider === "gemini") path = "/models/" + model + ":streamGenerateContent?alt=sse";
     if (provider === "anthropic") path = "/messages";
     assert.equal(request.url, base + path);
+    assert.equal(request.redirect, "error");
     const credential = request.headers.get("x-goog-api-key") ?? request.headers.get("x-api-key") ??
       request.headers.get("authorization")?.replace("Bearer ", "");
     assert.equal(credential, key);
@@ -2055,13 +2154,22 @@ test("Chrome restores independent language choices and skips an unanswered quest
 });
 
 test("Chrome refuses transfer, accepts manual models, and retries invalid keys across six providers", async t => {
+  const logs: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => logs.push(args));
   let answered = 0;
   const calls = services(t, url => {
     const requirement = "Требование " + ++answered;
     const resolved = answered > 1 ? "Требование " + (answered - 1) : undefined;
     return stream(url, JSON.stringify({ resolved, requirement, question: "Какой опыт по требованию " + answered + "?" }));
   });
-  const { browser, panelUrl } = await launchExtension(t);
+  const host = "https://o123.ingest.us.sentry.io";
+  const dsn = "https://" + "a".repeat(32) + "@o123.ingest.us.sentry.io/123";
+  const { browser, panelUrl } = await launchExtension(t, "", [], [], dsn);
+  const reports: string[] = [];
+  await browser.route(host + "/**", route => {
+    reports.push(route.request().postData()!);
+    return route.fulfill({ status: 200 });
+  });
   const turns: string[] = [];
   const second = await launchExtension(t);
   const intercept = panelApi((path, request) => {
@@ -2108,7 +2216,7 @@ test("Chrome refuses transfer, accepts manual models, and retries invalid keys a
     await save();
     await click("Разрешить");
     await page.getByText("Выбрана модель model-" + id).waitFor();
-    await message.fill("Опыт");
+    await message.fill("privateMarkerAnswer");
     await click("Отправить");
     await page.getByText(/Проверьте API-ключ/).waitFor();
     assert.ok(!await page.getByText("rejected-key").count());
@@ -2165,4 +2273,11 @@ test("Chrome refuses transfer, accepts manual models, and retries invalid keys a
   await page.getByText(/Использовано 80% доступного контекста/).waitFor();
   await page.getByText(/данные неполные/).waitFor();
   assert.equal(calls.filter(call => call.method === "POST").length, completed * 2 + 1);
+  assert.equal(reports.filter(report => report.includes('"message":"panel.turn"')).length, completed + 1);
+  assert.equal(logs.filter(([entry]) => (entry as { failure?: string }).failure === "invalidKey").length, completed);
+  const diagnostics = JSON.stringify({ reports, logs });
+  for (const secret of [token, deploymentId, "privateMarkerAnswer", "Тестовая вакансия", "Какой опыт",
+    "rejected-key", "key-routerai", "new-routerai", "Помоги соискателю", endpoint, ...turns]) {
+    assert.ok(!diagnostics.includes(secret));
+  }
 });

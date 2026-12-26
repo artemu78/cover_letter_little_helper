@@ -1,4 +1,5 @@
 import { isVacancy, sites, validVacancyId, type Vacancy } from "@helper/contracts";
+import { reportExtensionError } from "./diagnostics.ts";
 
 export function identify(url?: string) {
   if (!url) return;
@@ -47,6 +48,7 @@ export async function capture(tab: chrome.tabs.Tab): Promise<{ vacancy: Vacancy 
     const vacancy = { ...identity, ...page.result };
     if (isVacancy(vacancy)) return { vacancy };
   } catch {
+    reportExtensionError("vacancy.capture");
     return { error: "Нет доступа к странице. Проверьте разрешения расширения или вставьте описание." };
   }
   return { error: "Не удалось прочитать вакансию. Проверьте, что страница загрузилась, или вставьте описание." };

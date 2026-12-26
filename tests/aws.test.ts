@@ -39,7 +39,10 @@ test("the Function URL streams committed events and recovers after a disconnect"
     return {};
   });
   const { serve } = await import("../packages/backend/cloud.ts");
-  const headers = { "x-deployment-id": deploymentId, authorization: "Bearer " + token };
+  const logs: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => logs.push(args));
+  const headers = { "x-deployment-id": deploymentId, authorization: "Bearer " + token,
+    referer: "https://example.org/privateMarker" };
   async function invoke(path: string, body?: string, disconnect = false, expectedStatus = 200) {
     let output = "";
     let status = 0;
@@ -68,8 +71,14 @@ test("the Function URL streams committed events and recovers after a disconnect"
   }
   const health = JSON.parse(await invoke("/health"));
   assert.deepEqual(health, { version: 1, mode: "aws", owner, deploymentId, capabilities: ["health", "interview", "letter"] });
-  await invoke("/v1/pair", "x".repeat(16385), false, 413);
-  await invoke("/v1/pair", "{}", false, 401);
+  await invoke("/v1/pair", "privateMarker".repeat(1400), false, 413);
+  await invoke("/v1/pair", '{"code":"privateMarker"}', false, 401);
+  await invoke("/v1/chats/privateMarker", undefined, false, 404);
+  assert.deepEqual(logs, [
+    [{ operation: "pair", status: 413 }],
+    [{ operation: "pair", status: 401 }],
+    [{ operation: "chat", status: 404 }],
+  ]);
   const operationId = crypto.randomUUID();
   const turn = JSON.stringify({ action: "answer", text: "Опыт", expectedRevision: 0, operationId });
   const path = "/v1/chats/legacy";

@@ -1,5 +1,7 @@
 import { capture, captureKey } from "./vacancy.ts";
+import { monitorErrors } from "./diagnostics.ts";
 
+monitorErrors("worker");
 void chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
 
 const captures = new Map<number, { tabId: number; time: number }>();
