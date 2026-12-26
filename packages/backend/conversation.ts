@@ -1,15 +1,16 @@
 import { ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
-import { interview, legacyPrompt } from "./interview.ts";
+import { legacyPrompt } from "./interview.ts";
 import {
-  languages, simulatorLanguages, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  decisions, letterLimit, validText, languages, supportsSimulation, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
   type Chat, type Event, type Message, type Turn, type Profile,
 } from "@helper/contracts";
+import { respond } from "./letter.ts";
 import { hasConsent } from "./consent.ts";
 import { readProfile } from "./profile-store.ts";
-import { complete, ProviderFailure } from "./providers.ts";
-import { db, TableName } from "./database.ts";
+import { complete, ProviderFailure, providerTimeout } from "./providers.ts";
+import { chunks, db, TableName } from "./database.ts";
 import type { authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
@@ -62,14 +63,15 @@ function validLanguages(value?: LanguageChoices) {
 
 function parseTurn(body: unknown): Turn | undefined {
   if (!body || typeof body !== "object") return;
-  const { operationId, expectedRevision, text, action, retryOf, selection, languages } = body as Turn;
+  const { operationId, expectedRevision, text, action, retryOf, selection, languages, decision } = body as Turn;
   if (typeof operationId !== "string" || !/^[\w-]{1,64}$/.test(operationId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       typeof text !== "string" || !text.trim() || text.length > 2000) return;
-  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages"].includes(key))) return;
+  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages", "decision"].includes(key))) return;
   if (languages !== undefined && !validLanguages(languages)) return;
   if (selection !== undefined && !isSelection(selection)) return;
-  const fields = { operationId, expectedRevision, text, selection, languages };
+  if (decision !== undefined && typeof decision !== "string") return;
+  const fields = { operationId, expectedRevision, text, selection, languages, decision };
   if (action === "answer" && retryOf === undefined) return { ...fields, action };
   if (action === "retry" && typeof retryOf === "string" && /^[\w-]{1,64}$/.test(retryOf)) {
     return { ...fields, action, retryOf };
@@ -81,6 +83,7 @@ const operationKey = (chatId: string, id: string) => key("operation#" + chatId +
 const conflict = { status: 409, data: { error: "conflict" } };
 const missing = { status: 404, data: { error: "unknown" } };
 const terminal = (op: Operation) => ["done", "error"].includes(op.events.at(-1)!.type);
+const running = (op: Operation, now: number) => !terminal(op) && op.lease > now;
 const uncertain = { type: "error", uncertain: true } as const;
 
 function replay(chat: Chat, op: Operation, turn: Turn | undefined, chatId: string) {
@@ -96,14 +99,14 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
   const invalid = { status: 400, data: { error: "invalid" } };
   if (!turn.selection) {
     const choices = turn.languages ?? chat.languages;
-    if (chat.vacancy && choices && !Object.hasOwn(simulatorLanguages, choices.interview)) {
+    if (chat.vacancy && choices && !supportsSimulation(choices, true)) {
       return { status: 400, data: { error: "unsupportedLanguage" } };
     }
     return providerKey === undefined ? undefined : invalid;
   }
   if (!isProviderKey(providerKey)) return invalid;
   const prompt = [session.preferences.instructions, turn.text, turn.selection.model,
-    JSON.stringify(chat.vacancy ?? {}), ...chat.messages.map(message => message.text)];
+    JSON.stringify(chat.vacancy ?? {}), chat.letter?.text ?? "", ...chat.messages.map(message => message.text)];
   if (prompt.some(value => value.includes(providerKey) || /[a-f0-9]{96}/i.test(value))) return invalid;
   if (!await hasConsent(session, turn.selection.provider)) {
     return { status: 403, data: { error: "consentRequired" } };
@@ -112,10 +115,15 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
 
 async function canStart(chatId: string, chat: Chat, turn: Turn, now: number) {
   if (chat.revision !== turn.expectedRevision || chat.messages.length >= 40) return false;
+  if (chat.decision && chat.decision.kind !== "question") {
+    const options = decisions[chat.decision.kind];
+    if (!turn.decision || !Object.hasOwn(options, turn.decision) ||
+      options[turn.decision as keyof typeof options] !== turn.text) return false;
+  } else if (turn.decision) return false;
   if (turn.action === "answer") return !chat.active;
   if (!chat.active || chat.active !== turn.retryOf || chat.messages.at(-1)?.text !== turn.text) return false;
   const previous = await readOperation(chatId, chat.active);
-  return previous.lease <= now || terminal(previous);
+  return !running(previous, now);
 }
 
 function summary(id: string, chat: Chat): ChatSummary {
@@ -151,35 +159,89 @@ export async function createChat(session: Session, body: unknown) {
   const id = crypto.randomUUID();
   const chat: Chat = { vacancy: body, revision: 0, calls: 0, messages: [], expires: Date.now() + 86400000 };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, putChat(id, chat),
+    { ConditionCheck: session.access }, ...putChat(id, chat),
   ] }));
   return { status: 201, data: summary(id, chat) };
 }
 
-export async function restoreChat(chatId: string) {
+const chatPart = (chatId: string, index: number) => key(index ? "chat-part#" + chatId + "#" + index : "chat#" + chatId);
+
+async function snapshot(chatId: string, head?: Record<string, AttributeValue>) {
+  if (!head) return;
+  const count = Number(head.parts?.N ?? 1);
+  if (count === 1) return head.data.S;
+  const result = await db.send(new TransactGetItemsCommand({
+    TransactItems: Array.from({ length: count }, (_, index) => ({ Get: { TableName, Key: chatPart(chatId, index) } })),
+  }));
+  const parts = result.Responses!;
+  if (parts[0].Item?.revision.N !== head.revision.N) throw new Error("Chat changed during read");
+  return parts.map(part => part.Item!.data.S!).join("");
+}
+
+async function loadChat(chatId: string) {
   const result = await db.send(new TransactGetItemsCommand({
     TransactItems: [{ Get: { TableName, Key: key("chat#" + chatId) } }],
   }));
-  const snapshot = result.Responses![0].Item?.data.S;
-  if (!snapshot) return missing;
-  const chat: Chat = JSON.parse(snapshot);
+  const data = await snapshot(chatId, result.Responses![0].Item);
+  if (!data) return missing;
+  const chat: Chat = JSON.parse(data);
   if (chat.expires <= Date.now()) return { status: 410, data: { error: "expired" } };
+  return { chat };
+}
+
+export async function restoreChat(chatId: string) {
+  const result = await loadChat(chatId);
+  if (!("chat" in result)) return result;
+  const { chat } = result;
   const latest = chat.latest ?? chat.active;
   if (!latest) return { status: 200, data: chat };
   const operation = await readOperation(chatId, latest);
   return replay(chat, operation, undefined, chatId);
 }
 
-function putChat(chatId: string, chat: Chat, revision?: number) {
-  return { Put: {
+export async function editLetter(session: Session, chatId: string, body: unknown) {
+  const edit = body as { expectedRevision: number; text: string };
+  if (!edit || !Number.isSafeInteger(edit.expectedRevision) || !validText(edit.text, letterLimit) ||
+    Object.keys(edit).length !== 2) return { status: 400, data: { error: "invalid" } };
+  const result = await loadChat(chatId);
+  if (!("chat" in result)) return result;
+  const { chat } = result;
+  if (!chat.letter || chat.revision !== edit.expectedRevision) return conflict;
+  const operation = chat.active && await readOperation(chatId, chat.active);
+  if (operation && running(operation, Date.now())) return conflict;
+  const updated = {
+    ...chat, letter: { ...chat.letter, text: edit.text }, revision: chat.revision + 1, expires: Date.now() + 86400000,
+  };
+  if (operation) {
+    delete updated.active;
+    delete updated.latest;
+  }
+  await db.send(new TransactWriteItemsCommand({ TransactItems: [
+    { ConditionCheck: session.access }, ...putChat(chatId, updated, chat.revision, chunks(chat).length),
+  ] }));
+  return { status: 200, data: updated };
+}
+
+function putChat(chatId: string, chat: Chat, revision?: number, previousParts = 1) {
+  const data = chunks(chat);
+  const items: TransactWriteItem[] = [{ Put: {
     TableName, Item: {
-      ...key("chat#" + chatId), summary: { S: JSON.stringify(summary(chatId, chat)) },
-      data: { S: JSON.stringify(chat) },
+      ...chatPart(chatId, 0), summary: { S: JSON.stringify(summary(chatId, chat)) },
+      data: { S: data[0] }, parts: { N: String(data.length) },
       revision: { N: String(chat.revision) }, expires: { N: String(chat.expires) },
     },
     ConditionExpression: revision !== undefined ? "revision = :revision AND expires > :now" : "attribute_not_exists(revision)",
     ExpressionAttributeValues: revision !== undefined ? { ":revision": { N: String(revision) }, ":now": { N: String(Date.now()) } } : undefined,
-  } };
+  } }];
+  for (let index = 1; index < data.length; index++) {
+    items.push({ Put: { TableName, Item: {
+      ...chatPart(chatId, index), data: { S: data[index] }, expires: { N: String(chat.expires) },
+    } } });
+  }
+  for (let index = data.length; index < previousParts; index++) {
+    items.push({ Delete: { TableName, Key: chatPart(chatId, index) } });
+  }
+  return items;
 }
 
 function operationItem(chatId: string, op: Operation) {
@@ -191,18 +253,21 @@ function operationItem(chatId: string, op: Operation) {
 
 async function startOperation(session: Session, chatId: string, chat: Chat, turn: Turn, attempt: string, now: number) {
   const revision = chat.expires ? turn.expectedRevision : undefined;
+  const previousParts = chunks(chat).length;
   if (turn.action === "answer") chat.messages.push({ role: "applicant", text: turn.text });
   chat.revision++;
   chat.active = turn.operationId;
   chat.latest = turn.operationId;
   if (turn.action === "answer") chat.expires = now + 86400000;
   chat.calls++;
+  // Finishing an interview can require a second call to draft the letter.
+  const budget = chat.vacancy && turn.selection ? 2 * providerTimeout + 6000 : 15000;
   const op: Operation = {
-    turn, attempt, lease: now + 15000,
+    turn, attempt, lease: now + budget,
     events: [{ chatId, operationId: turn.operationId, sequence: 0, type: "progress" }],
   };
   await db.send(new TransactWriteItemsCommand({ TransactItems: [
-    { ConditionCheck: session.access }, putChat(chatId, chat, revision),
+    { ConditionCheck: session.access }, ...putChat(chatId, chat, revision, previousParts),
     { Put: {
       TableName, Item: operationItem(chatId, op), ConditionExpression: "attribute_not_exists(#key)",
       ExpressionAttributeNames: { "#key": "name" },
@@ -213,6 +278,7 @@ async function startOperation(session: Session, chatId: string, chat: Chat, turn
 
 async function runOperation(session: Session, chatId: string, chat: Chat, op: Operation, profile?: Profile, providerKey?: string) {
   const { turn } = op;
+  const previousParts = chunks(chat).length;
   async function emit(update: Update) {
     const sequence = op.events.length;
     if (Date.now() >= op.lease) throw new Error("Expired lease");
@@ -224,14 +290,15 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
         ExpressionAttributeNames: { "#count": "count" }, ExpressionAttributeValues: { ":count": { N: String(sequence) } } } },
     ];
     // Commit the final event and any chat changes together, including usage on failure.
-    if (update.type === "done") writes.push(putChat(chatId, chat, chat.revision - 1));
-    if (update.type === "error" && turn.selection) writes.push(putChat(chatId, chat, chat.revision));
+    if (update.type === "done") writes.push(...putChat(chatId, chat, chat.revision - 1, previousParts));
+    if (update.type === "error" && turn.selection) writes.push(...putChat(chatId, chat, chat.revision, previousParts));
     await db.send(new TransactWriteItemsCommand({ TransactItems: writes }));
     op.events = next.events;
   }
 
+  const next = structuredClone(chat);
   const generate = (messages: Message[]) => {
-    if (chat.vacancy && profile) return interview(chat, turn, profile, session.preferences.instructions, emit, providerKey);
+    if (chat.vacancy && profile) return respond(next, turn, profile, session.preferences, emit, op.lease, providerKey);
     if (!turn.selection) return simulate(messages, emit);
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
@@ -241,11 +308,16 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   let failure: Update | undefined;
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
-    chat.messages = output.messages;
+    next.messages = output.messages;
+    chat = next;
   } catch (error) {
     failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure } : uncertain;
   }
-  if (turn.selection) addUsage(chat, op.events.find(event => event.type === "usage") ?? { type: "usage" });
+  if (turn.selection) {
+    const usage = op.events.filter(event => event.type === "usage");
+    if (!usage.length) addUsage(chat, { type: "usage" });
+    for (const event of usage) addUsage(chat, event);
+  }
   if (!failure) {
     delete chat.active;
     chat.revision++;
@@ -264,10 +336,12 @@ export async function conversation(session: Session, chatId: string, operationId
   const result = await db.send(new TransactGetItemsCommand({
     TransactItems: [chatKey, opKey].map(Key => ({ Get: { TableName, Key } })),
   }));
-  const [snapshot, record] = result.Responses!.map(row => row.Item?.data.S);
+  const [head, operation] = result.Responses!;
+  const data = await snapshot(chatId, head.Item);
+  const record = operation.Item?.data.S;
   const now = Date.now();
-  const chat: Chat = snapshot ? JSON.parse(snapshot) : { revision: 0, calls: 0, messages: [], expires: 0 };
-  if (snapshot && chat.expires <= now) return { status: 410, data: { error: "expired" } };
+  const chat: Chat = data ? JSON.parse(data) : { revision: 0, calls: 0, messages: [], expires: 0 };
+  if (data && chat.expires <= now) return { status: 410, data: { error: "expired" } };
   if (record) return replay(chat, JSON.parse(record), turn, chatId);
   if (!turn) return missing;
 

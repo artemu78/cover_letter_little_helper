@@ -14,6 +14,8 @@ export const db = new DynamoDBClient({
   maxAttempts: 1,
 });
 export const TableName = "Deployment";
+// A Unicode code point occupies at most four UTF-8 bytes. Leave room for keys and metadata.
+export const chunks = (value: object) => JSON.stringify(value).match(/.{1,90000}/gsu)!;
 const Key = { name: { S: "local" } };
 
 export async function deploymentId() {

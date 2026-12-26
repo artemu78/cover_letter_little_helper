@@ -9,11 +9,18 @@ export interface LanguageChoices {
   letter: Language;
 }
 
+export function supportsSimulation(choices: LanguageChoices, vacancy: boolean) {
+  return Object.hasOwn(simulatorLanguages, choices.interview) &&
+    (!vacancy || Object.hasOwn(simulatorLanguages, choices.letter));
+}
+
 export interface Interview {
   skipped: string[];
   answered: string[];
   current?: string;
   assumption?: string;
+  evidence?: string[];
+  confirmedOutcomes?: string[];
 }
 
 export interface Turn {
@@ -22,6 +29,7 @@ export interface Turn {
   operationId: string;
   expectedRevision: number;
   action: "answer" | "retry";
+  decision?: Decision;
   text: string;
   retryOf?: string;
 }
@@ -56,7 +64,24 @@ export function isVacancy(input: unknown): input is Vacancy {
     sites.includes(site) && validVacancyId(vacancyId);
 }
 
+export const generateNow = "Сгенерировать сейчас";
+export const letterLimit = 4000;
+
+export const decisions = {
+  conflict: { personal: "Личные инструкции", employer: "Указания работодателя" },
+  ask: { approve: "Разрешить для этой вакансии", decline: "Пропустить факт" },
+} as const;
+export type Decision = keyof typeof decisions.conflict | keyof typeof decisions.ask;
+
 export interface Chat {
+  decision?: { kind: "conflict" | "question" } | { kind: "ask"; fingerprint: string };
+  choice?: "personal" | "employer";
+  conflictVersion?: number;
+  permissions?: { fingerprint: string; approved: boolean }[];
+  revisionRequest?: string;
+  early?: boolean;
+  letter?: { text: string; operationId: string };
+  warning?: string;
   interview?: Interview;
   languages?: LanguageChoices;
   vacancy?: Vacancy;
@@ -90,6 +115,7 @@ export interface Status extends Chat {
 export const chatCollection = "/v1/chats";
 export const chatsPath = chatCollection + "/";
 export const chatDetail = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})$/;
+export const letterRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/letter$/;
 export const chatRoute = /^\/v1\/chats\/([a-zA-Z0-9_-]{1,64})\/(turns|operations\/([a-zA-Z0-9_-]{1,64}))$/;
 export const operationPath = (chatId: string, operationId: string) =>
   chatsPath + chatId + "/operations/" + operationId;

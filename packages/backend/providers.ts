@@ -17,6 +17,8 @@ export class ProviderFailure extends Error {
   }
 }
 
+export const providerTimeout = 9000;
+
 async function request(provider: Provider, key: string, path: string, body?: object) {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (provider === "anthropic") {
@@ -27,7 +29,7 @@ async function request(provider: Provider, key: string, path: string, body?: obj
 
   const response = await fetch(base[provider] + path, {
     method: body ? "POST" : "GET", headers, body: body && JSON.stringify(body),
-    redirect: "error", signal: AbortSignal.timeout(9000),
+    redirect: "error", signal: AbortSignal.timeout(providerTimeout),
   });
   if (!response.ok) {
     if (response.status === 400) {

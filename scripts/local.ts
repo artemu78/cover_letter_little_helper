@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
-import { chatCollection, chatDetail, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
+import { chatCollection, chatDetail, letterRoute, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
@@ -29,6 +29,7 @@ function samPath(method: string, url: string) {
   const provider = providerRoute.exec(url);
   if (provider && (method === "POST" || (method === "GET" && provider[2] === "consent"))) return url;
   if (method === "GET" && chatDetail.test(url)) return url;
+  if (method === "PATCH" && letterRoute.test(url)) return url;
   const route = chatRoute.exec(url);
   if (!route) return routes.get(method + " " + url);
   const chatId = encodeURIComponent(route[1]);
@@ -71,7 +72,7 @@ async function forward(request: IncomingMessage, response: ServerResponse, path:
         request.headers["x-provider-key"] && { "X-Provider-Key": request.headers["x-provider-key"].toString() }),
     },
     body: request.method === "GET" ? undefined : body,
-    redirect: "error", signal: AbortSignal.timeout(15000),
+    redirect: "error", signal: AbortSignal.timeout(25000),
   });
   const route = chatRoute.exec(path);
   if (route && request.method === "POST") {
@@ -114,7 +115,7 @@ async function stream(response: ServerResponse, result: Promise<Response>, statu
   if (response.destroyed) return;
   if (reply?.status === 202) {
     send(await reply.json() as Event[]);
-    const deadline = Date.now() + 16000;
+    const deadline = Date.now() + 25000;
     while (!response.destroyed && Date.now() < deadline) {
       await delay(500);
       const poll = await pollStatus();
