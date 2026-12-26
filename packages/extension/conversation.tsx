@@ -49,8 +49,10 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
   const decision = status?.decision?.kind;
 
   async function request(path: string, turn?: Turn | { text: string; expectedRevision: number }, apiKey?: string) {
+    let method = turn ? "POST" : "GET";
+    if (path.endsWith("/letter")) method = "PATCH";
     const response = await fetch(endpoint + path, {
-      method: path.endsWith("/letter") ? "PATCH" : turn ? "POST" : "GET",
+      method,
       headers: {
         "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
         ...(apiKey && { "X-Provider-Key": apiKey }),

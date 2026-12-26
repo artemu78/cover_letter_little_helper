@@ -119,6 +119,16 @@ function nextState(previous: Interview | undefined, answer: string, declined: bo
   return state;
 }
 
+function recordEvidence(state: Interview, previous: Interview | undefined, answer: string, unresolved: boolean) {
+  if (previous?.assumption && /^(да|yes)[.!]?$/i.test(answer)) {
+    state.evidence ??= [];
+    state.evidence.push(previous.assumption);
+  } else if (state.current && !unresolved && answer !== "Пропустить") {
+    state.evidence ??= [];
+    state.evidence.push(answer);
+  }
+}
+
 export async function interview(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, key?: string) {
   const previous = chat.interview;
   const answer = turn.text.trim();
@@ -146,12 +156,7 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
     reply = simulate(chat, profile, state, answer, english);
   }
   if (state.current && state.current !== reply?.requirement) state.answered.push(state.current);
-  if (state.current && !unresolved && answer !== "Пропустить") {
-    (state.evidence ??= []).push(answer);
-  }
-  if (previous?.assumption && /^(да|yes)[.!]?$/i.test(answer)) {
-    (state.evidence ??= []).push(previous.assumption);
-  }
+  recordEvidence(state, previous, answer, unresolved);
   state.current = reply?.requirement;
   state.assumption = reply?.assumption;
   const text = reply?.question ?? reply?.assumption;

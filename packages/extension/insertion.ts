@@ -23,9 +23,8 @@ function application(site: Site, url: string, vacancyId: string, text: string | 
     if (target.origin !== location.origin) return false;
     const pathId = /\/(?:vacancy|jobs\/view)\/(\d+)(?:\/|$)/.exec(target.pathname)?.[1];
     if (pathId) ids.push(pathId);
-    for (const name of ["vacancyId", "vacancy_id", "jobId", "jobPostingId"]) {
-      ids.push(...target.searchParams.getAll(name));
-    }
+    const names = ["vacancyId", "vacancy_id", "jobId", "jobPostingId"];
+    ids.push(...names.flatMap(name => target.searchParams.getAll(name)));
   }
   if (!ids.length || ids.some(id => id !== vacancyId)) return false;
   if (text === null) return true;
@@ -41,7 +40,7 @@ export async function insert(tab: chrome.tabs.Tab, chat: ChatSummary, text?: str
   if (identity?.site !== chat.site || identity.vacancyId !== chat.vacancyId) return false;
   const current = await chrome.tabs.get(tab.id);
   if (!current.active || current.url !== tab.url || current.windowId !== tab.windowId) return false;
-  const clean = text?.replace(/<[^>]*>/g, "").replace(/[\p{Cc}\p{Cf}]/gu, char => char === "\n" || char === "\t" ? char : "");
+  const clean = text?.replace(/<[^<>]*>/g, "").replace(/[\p{Cc}\p{Cf}]/gu, char => char === "\n" || char === "\t" ? char : "");
   if (clean !== undefined && !clean.trim()) return false;
   const [page] = await chrome.scripting.executeScript({
     target: { tabId: tab.id }, func: application, args: [chat.site, tab.url, chat.vacancyId, clean ?? null],

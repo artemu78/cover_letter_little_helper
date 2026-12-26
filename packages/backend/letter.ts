@@ -9,7 +9,9 @@ import { ProviderFailure, complete } from "./providers.ts";
 
 const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
 type Emit = Parameters<typeof complete>[4];
-const damaging = /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|failed|fired|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't|не удалось|не смог|не знаю|не имеет опыта/i;
+const damaging = (text: string) =>
+  /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|не удалось|не смог|не знаю|не имеет опыта/i.test(text) ||
+  /failed|fired|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't/i.test(text);
 const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
 const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 
@@ -23,9 +25,11 @@ function applyDecision(chat: Chat, turn: Turn) {
   } else if (decision?.kind === "conflict") {
     chat.choice = turn.decision === "personal" ? "personal" : "employer";
   } else if (decision?.kind === "ask") {
-    (chat.permissions ??= []).push({ fingerprint: decision.fingerprint, approved: turn.decision === "approve" });
+    chat.permissions ??= [];
+    chat.permissions.push({ fingerprint: decision.fingerprint, approved: turn.decision === "approve" });
   } else if (decision?.kind === "question") {
-    (chat.interview!.evidence ??= []).push(text);
+    chat.interview!.evidence ??= [];
+    chat.interview!.evidence.push(text);
   } else {
     chat.early = false;
     chat.revisionRequest = chat.letter && text;
@@ -33,7 +37,7 @@ function applyDecision(chat: Chat, turn: Turn) {
 }
 
 function evidence(chat: Chat, profile: Profile) {
-  const eligible = profile.facts.filter(fact => fact.confirmed && !damaging.test(fact.value) && !sensitive.test(fact.value));
+  const eligible = profile.facts.filter(fact => fact.confirmed && !damaging(fact.value) && !sensitive.test(fact.value));
   const asked = eligible.filter(fact => fact.disclosure === "Ask first");
   const permission = (fact: Fact) => chat.permissions?.find(item => item.fingerprint === fingerprint(fact));
   const permitted = eligible.filter(fact => fact.disclosure === "Public" ||
@@ -46,7 +50,7 @@ function evidence(chat: Chat, profile: Profile) {
   const hidden = profile.facts.filter(fact => !ids.has(fact.id));
   const restrictedNames = new Set(hidden.flatMap(fact => names(fact.value))
     .filter(name => !publicNames.has(name)).map(name => name.toLowerCase()));
-  const safe = (text: string) => !damaging.test(text) && !disclosesFact(text, profile, ids) &&
+  const safe = (text: string) => !damaging(text) && !disclosesFact(text, profile, ids) &&
     !blockedText.some(value => text.toLowerCase().includes(value)) &&
     !text.toLowerCase().split(/[^\p{L}\d-]+/u).some(word => restrictedNames.has(word));
   const usable = (text: string) => safe(text) && !sensitive.test(text);
@@ -68,8 +72,10 @@ interface Reply {
 function groundedClaims(text: string, data: Evidence, title: string) {
   const numbers = (value: string) => value.match(/\d+(?:[.,]\d+)?\s*%?/g)?.map(item => item.replace(/\s/g, "")) ?? [];
   const sources = [title, ...data.answers, ...data.permitted.map(fact => fact.value), ...data.stories.map(story => story.text)];
-  const speed = /(?:became|got|were|ran|loaded|worked) faster|made [^\n.]{1,60} faster|ускорил[аоись]*|стал[аои]? быстрее|сократил[аоись]* время/i;
-  if (speed.test(text) && !sources.some(source => speed.test(source))) return false;
+  const speed = (value: string) =>
+    /(?:became|got|were|ran|loaded|worked) faster|made [^\n.]{1,60} faster/i.test(value) ||
+    /ускорил[аоись]*|стал[аои]? быстрее|сократил[аоись]* время/i.test(value);
+  if (speed(text) && !sources.some(speed)) return false;
   const supported = new Set(sources.flatMap(numbers));
   return numbers(text).every(number => supported.has(number));
 }
@@ -90,6 +96,12 @@ function simulate(chat: Chat, data: Evidence, instructions: string): Reply {
   const preference = chat.choice === "personal" ? personal : employer;
   const useEnglish = preference && (chat.choice || language === "auto") ? preference === "en" : english;
   const introduction = useEnglish ? "I’m applying for the " + title + " position." : "Откликаюсь на вакансию «" + title + "».";
+  const work = simulatedExperience(data, description, useEnglish);
+  if (work && /без вступления|remove the introduction/i.test(chat.revisionRequest ?? "")) return { letter: work };
+  return { letter: [introduction, work].filter(Boolean).join(" ") };
+}
+
+function simulatedExperience(data: Evidence, description: string, useEnglish: boolean) {
   const achievement = data.permitted.find(fact => fact.kind === "achievement" &&
     fact.value.split(/\s+/).some(word => word.length > 2 && description.toLowerCase().includes(word.toLowerCase())));
   const role = data.permitted.find(fact => fact.kind === "role")?.value;
@@ -109,8 +121,7 @@ function simulate(chat: Chat, data: Evidence, instructions: string): Reply {
   } else if (!work && role && !useEnglish) {
     work = "Моя специализация — " + role + ".";
   }
-  if (work && /без вступления|remove the introduction/i.test(chat.revisionRequest ?? "")) return { letter: work };
-  return { letter: [introduction, work].filter(Boolean).join(" ") };
+  return work;
 }
 
 async function draft(chat: Chat, profile: Profile, data: Evidence, instructions: string, turn: Turn, emit: Emit, key?: string) {
@@ -150,7 +161,7 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
     chat.decision = { kind: "ask", fingerprint: fingerprint(fact) };
     return "Включить в письмо этот факт? «" + fact.value + "»";
   }
-  if (!validText(letter, letterLimit) || !data.usable(letter) || /<[^>]*>/.test(letter) ||
+  if (!validText(letter, letterLimit) || !data.usable(letter) || /<[^<>]*>/.test(letter) ||
     !groundedClaims(letter, data, chat.vacancy!.title)) throw invalid;
   chat.letter = { text: letter.trim(), operationId };
   delete chat.revisionRequest;
