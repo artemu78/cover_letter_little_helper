@@ -18,6 +18,7 @@ const routes = new Map([
   ["POST " + pairPath, pairPath],
   ["GET " + applicantPath, applicantPath],
   ["PATCH " + applicantPath, applicantPath],
+  ["DELETE " + applicantPath, applicantPath],
   ["GET " + profilePath, profilePath],
   ["PATCH " + profilePath, profilePath],
   ["GET " + exportPath, exportPath],
@@ -149,7 +150,7 @@ const server = createServer({
   }
   try {
     if (path !== healthPath) return await forward(request, response, path);
-    const health = await readSamHealth();
+    const health = await readSamHealth(request.headers["x-deployment-id"]?.toString());
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(health));
   } catch {
@@ -158,13 +159,22 @@ const server = createServer({
   }
 });
 
-async function readSamHealth() {
+async function readSamHealth(target?: string) {
   const response = await fetch(samAddress.origin + healthPath, {
+    headers: target ? { "X-Deployment-Id": target } : {},
     redirect: "error", signal: AbortSignal.timeout(12000),
   });
   const body: unknown = await response.json();
   if (!response.ok || !isLocalHealth(body)) throw new Error("Invalid health response");
   return body;
+}
+
+// Only the local process can reach maintenance through the loopback SAM API.
+async function maintain() {
+  const response = await fetch(samAddress.origin + "/maintenance", {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(25000),
+  });
+  if (!response.ok || !(await response.json()).completed) throw new Error("Maintenance failed");
 }
 
 const env = {
@@ -212,13 +222,25 @@ const stop = () => {
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
+let timer: ReturnType<typeof setTimeout> | undefined;
+async function periodicMaintenance() {
+  try {
+    await maintain();
+  } catch {
+    console.error("Очистка не завершена. Повторим через минуту.");
+  }
+  if (!stopping) timer = setTimeout(periodicMaintenance, 60000);
+}
+
 try {
   for (let attempt = 0; attempt <= 30; attempt++) {
     if (stopping) break;
     if (sam.exitCode !== null || sam.signalCode) throw new Error("SAM stopped");
     try {
+      await maintain();
       const health = await readSamHealth();
       ready = true;
+      timer = setTimeout(periodicMaintenance, 60000);
       console.log(endpoint, "Идентификатор развёртывания", health.deploymentId);
       break;
     } catch (error) {
@@ -229,6 +251,7 @@ try {
   await stopped;
   if (!stopping) throw new Error("SAM stopped unexpectedly");
 } finally {
+  clearTimeout(timer);
   server.close();
   stop();
   try {

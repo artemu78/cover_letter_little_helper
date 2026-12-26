@@ -26,6 +26,11 @@ Resources:
           Properties:
             Path: /health
             Method: GET
+        Maintenance:
+          Type: Api
+          Properties:
+            Path: /maintenance
+            Method: POST
         Pair:
           Type: Api
           Properties:
@@ -41,6 +46,11 @@ Resources:
           Properties:
             Path: /v1/applicant
             Method: PATCH
+        DeleteApplicant:
+          Type: Api
+          Properties:
+            Path: /v1/applicant
+            Method: DELETE
         ReadConsent:
           Type: Api
           Properties:

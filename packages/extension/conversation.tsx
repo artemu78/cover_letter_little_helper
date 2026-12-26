@@ -4,7 +4,7 @@ import {
   type Event, type Status, type Turn, type Chat, type ChatSummary, type LearningDecision, type Merge,
 } from "@helper/contracts";
 import { Letter } from "./letter.tsx";
-import { savedModel, verify } from "./connection.ts";
+import { savedModel, verify, withDevice } from "./connection.ts";
 
 const updateRequired = "Обновите локальный сервер для поддержки сопроводительных писем.";
 const failures = {
@@ -68,7 +68,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       body: turn && JSON.stringify(turn),
       signal: AbortSignal.timeout(27000),
     });
-    if (response.status === 410) {
+    if (response.status === 410 || (response.status === 404 && path === chatsPath + chatId)) {
       if (mounted.current) onExpired();
       throw new Error("Срок хранения чата истёк.");
     }
@@ -122,7 +122,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       const current = (await chrome.storage.session.get(key))[key] as Draft | undefined;
       if (current?.operationId !== operationId) return;
       if (current.text && (rejected || current.retry)) {
-        await chrome.storage.session.set({ [key]: { text: current.text } });
+        await withDevice(id, () => chrome.storage.session.set({ [key]: { text: current.text } }));
       } else {
         await chrome.storage.session.remove(key);
       }
@@ -210,7 +210,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         const draft = turn.action === "retry"
           ? { text: previous?.text ?? "", operationId: turn.operationId, retry: true }
           : { text: turn.text, operationId: turn.operationId };
-        await chrome.storage.session.set({ [key]: draft });
+        await withDevice(id, () => chrome.storage.session.set({ [key]: draft }));
         return draft;
       });
       setPartial("");
@@ -377,7 +377,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
         onChange={event => {
           const value = event.target.value;
           setText(value);
-          void navigator.locks.request(key, () => chrome.storage.session.set({ [key]: { text: value } }));
+          void navigator.locks.request(key, () => withDevice(id, () => chrome.storage.session.set({ [key]: { text: value } })));
         }} />
       <button type="submit" disabled={blocked || !text.trim()}>
         {status?.letter && !decision ? "Изменить письмо" : "Отправить"}
@@ -403,7 +403,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
       status && status.calls > 0 && <small>Вызовов симулятора: {status.calls}</small>}
     {status?.warning && <p role="alert">{status.warning}</p>}
-    {status?.letter && status.vacancy && <Letter tab={tab} chat={chat} storageKey={key + "/letter"}
+    {status?.letter && status.vacancy && <Letter id={id} tab={tab} chat={chat} storageKey={key + "/letter"}
       saved={status.letter.text} revision={status.revision} busy={busy} onSave={saveLetter} />}
     {learning()}
     {actions()}

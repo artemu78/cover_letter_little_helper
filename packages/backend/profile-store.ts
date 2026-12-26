@@ -30,7 +30,7 @@ export function profileWrites(session: Session, before: Profile, profile: Profil
   const data = chunks(profile);
   if (data.length > 10) return false;
   const items: TransactWriteItem[] = [
-    { ConditionCheck: session.access },
+    { ConditionCheck: session.access }, { ConditionCheck: session.guard },
     { Put: {
       TableName, Item: {
         ...key(session), version: { N: String(profile.version) }, parts: { N: String(data.length) }, data: { S: data[0] },

@@ -300,3 +300,104 @@ test("closed panel stays passive, then verifies only the expected local deployme
   await page.getByText("Подключено").waitFor();
   assert.deepEqual(new Set(requests), new Set(["https://127.0.0.1:3443/health"]));
 });
+
+test("Only confirmed deletion clears the selected deployment on this and another device", async t => {
+  const id = crypto.randomUUID();
+  const other = crypto.randomUUID();
+  const health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
+  let deleted = false;
+  let offline = false;
+  let revoked = false;
+  let deletions = 0;
+  async function connect(token: string) {
+    const { browser, panelUrl } = await launchExtension(t);
+    await browser.route(endpoint + "/**", route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (offline) return route.abort();
+      if (path === "/health") {
+        assert.equal(request.headers().authorization, undefined);
+        return route.fulfill({ json: deleted ? { ...health, deleted: true } : health });
+      }
+      if (path === "/v1/pair") return route.fulfill({ json: { token } });
+      if (revoked) return route.fulfill({ status: 401, json: { error: "unauthorized" } });
+      if (request.method() === "DELETE") {
+        assert.equal(path, "/v1/applicant");
+        assert.deepEqual(request.postDataJSON(), { confirm: true, deploymentId: id });
+        assert.equal(request.headers().authorization, "Bearer " + token);
+        deletions++;
+        deleted = true;
+        return route.fulfill({ json: { deleted: true, deploymentId: id } });
+      }
+      if (path === "/v1/profile") return route.fulfill({ json: { version: 0, facts: [], stories: [] } });
+      if (path === "/v1/chats") return route.fulfill({ json: [] });
+      return route.fulfill({ json: { version: 1, instructions: "Кратко" } });
+    });
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(panelUrl);
+    await page.getByLabel("Идентификатор развёртывания").fill(id);
+    await page.getByRole("button", { name: "Проверить подключение" }).click();
+    await page.getByLabel("Код сопряжения").fill("a".repeat(96));
+    await page.getByRole("button", { name: "Подключить устройство" }).click();
+    await page.getByLabel("Личные инструкции").waitFor();
+    await page.evaluate(async ({ id, other, endpoint }) => {
+      await chrome.storage.local.set({ ["last-chat/" + id]: "one", [endpoint + "/" + other]: "keep" });
+      await chrome.storage.session.set({
+        [endpoint + "/" + id + "/conversation/1/one/letter"]: "draft",
+        ["pasted/1/" + id]: { id: "one", url: "https://example.com" },
+        ["pasted/1/" + other]: "keep",
+      });
+      const db = await new Promise<IDBDatabase>(resolve => {
+        const open = indexedDB.open("cv", 1);
+        open.onupgradeneeded = () => open.result.createObjectStore("originals");
+        open.onsuccess = () => resolve(open.result);
+      });
+      const tx = db.transaction("originals", "readwrite");
+      for (const key of [id, id + "/pending/draft", other]) tx.objectStore("originals").put("file", key);
+      await new Promise<void>(resolve => { tx.oncomplete = () => resolve(); });
+      db.close();
+    }, { id, other, endpoint });
+    return page;
+  }
+  const first = await connect("b".repeat(96));
+  const second = await connect("c".repeat(96));
+  const remove = first.getByRole("button", { name: "Удалить мои данные", exact: true });
+  await remove.click();
+  await first.getByText(/экспорт.*провайдер.*другие развёртывания.*AWS/i).waitFor();
+  await first.getByRole("button", { name: "Отмена", exact: true }).click();
+  assert.equal(deletions, 0);
+  revoked = true;
+  await second.reload();
+  await second.getByText(/Подключите устройство заново/).waitFor();
+  revoked = false;
+  offline = true;
+  await second.reload();
+  await second.getByText(/Сервер недоступен/).waitFor();
+  assert.equal(await second.evaluate(async key => (await chrome.storage.local.get(key))[key], endpoint + "/" + id), "c".repeat(96));
+  offline = false;
+  await remove.click();
+  await first.getByRole("button", { name: "Подтвердить удаление" }).click();
+  await first.getByText(/Данные удалены/).waitFor();
+  assert.equal(deletions, 1);
+  await second.reload();
+  await second.getByText(/Данные удалены/).waitFor();
+  for (const page of [first, second]) {
+    const data = await page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>(resolve => {
+        const open = indexedDB.open("cv", 1);
+        open.onsuccess = () => resolve(open.result);
+      });
+      const files = await new Promise<IDBValidKey[]>(resolve => {
+        const read = db.transaction("originals").objectStore("originals").getAllKeys();
+        read.onsuccess = () => resolve(read.result);
+      });
+      db.close();
+      return { local: await chrome.storage.local.get(null), session: await chrome.storage.session.get(null), files };
+    });
+    assert.deepEqual(data.local, { [endpoint + "/" + other]: "keep" });
+    assert.deepEqual(data.session, { ["pasted/1/" + other]: "keep" });
+    assert.deepEqual(data.files, [other]);
+    assert.equal(await page.getByLabel("Идентификатор развёртывания").inputValue(), "");
+  }
+});

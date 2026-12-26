@@ -4,8 +4,10 @@ import {
   isProviderKey, isLimits, isSelection, profilePath, previewPath, approvePath,
 } from "@helper/contracts";
 
+import { storeOriginal } from "./cv-store.ts";
+
 const storage = chrome.storage.local;
-const key = (id: string) => endpoint + "/" + id;
+export const key = (id: string) => endpoint + "/" + id;
 const selected = endpoint + "/selected";
 export class ConnectionError extends Error {}
 
@@ -63,11 +65,44 @@ export async function profileRequest<T>(id: string, token: string, path: string,
   return result as T;
 }
 
+export class DeletedDeployment extends ConnectionError {}
+
+export async function clearDeployment(id: string) {
+  await navigator.locks.request(key(id), async () => {
+    await navigator.locks.request("cv/" + id, () => storeOriginal(id));
+    const session = await chrome.storage.session.get(null);
+    const prefix = key(id) + "/conversation/";
+    const drafts = Object.keys(session).filter(name => name.startsWith(prefix) ||
+      (name.startsWith("pasted/") && name.endsWith("/" + id)));
+    await chrome.storage.session.remove(drafts);
+    const local = await storage.get(selected);
+    const remove = [key(id), modelKey(id), "last-chat/" + id];
+    if (local[selected] === id) remove.push(selected);
+    await storage.remove(remove);
+  });
+}
+
+export async function deleteApplicant(id: string, token: string) {
+  await verify(id);
+  const result = await request(applicantPath, {
+    method: "DELETE", headers: {
+      "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
+    },
+    body: JSON.stringify({ confirm: true, deploymentId: id }),
+  });
+  if (!result || !("deleted" in result) || result.deleted !== true ||
+      !("deploymentId" in result) || result.deploymentId !== id) {
+    throw new ConnectionError("Удаление не подтверждено. Проверьте подключение.");
+  }
+  await clearDeployment(id);
+}
+
 export async function verify(id: string) {
   await restrictStorage();
-  const health: unknown = await request(healthPath);
+  const health: unknown = await request(healthPath, { headers: { "X-Deployment-Id": id } });
   if (!isLocalHealth(health)) throw new ConnectionError("Несовместимый сервер. Проверьте режим и версию.");
   if (health.deploymentId !== id) throw new ConnectionError("Идентификатор сервера не совпадает. Проверьте данные в терминале.");
+  if (health.deleted) throw new DeletedDeployment("Данные удалены.");
   return health;
 }
 
@@ -107,8 +142,15 @@ export async function savedModel(id: string): Promise<DeviceModel | undefined> {
   return saved;
 }
 
+export async function withDevice<T>(id: string, action: () => Promise<T>) {
+  return navigator.locks.request(key(id), async () => {
+    if (!isCredential((await storage.get(key(id)))[key(id)])) throw new ConnectionError("Подключите устройство заново.");
+    return action();
+  });
+}
+
 export async function saveModel(id: string, value: DeviceModel) {
-  await storage.set({ [modelKey(id)]: value });
+  await withDevice(id, () => storage.set({ [modelKey(id)]: value }));
 }
 
 export async function providerRequest(id: string, token: string, provider: Provider, action: "check" | "approve" | "models", apiKey?: string) {

@@ -16,9 +16,15 @@ export const db = new DynamoDBClient({
 export const TableName = "Deployment";
 // A Unicode code point occupies at most four UTF-8 bytes. Leave room for keys and metadata.
 export const chunks = (value: object) => JSON.stringify(value).match(/.{1,90000}/gsu)!;
-const Key = { name: { S: "local" } };
+export const localKey = { name: { S: "local" } };
+const Key = localKey;
 
-export async function deploymentId() {
+export const activeDeployment = (id: string) => ({
+  TableName, Key, ConditionExpression: "id = :id AND attribute_not_exists(purging)",
+  ExpressionAttributeValues: { ":id": { S: id } },
+});
+
+export async function deploymentState() {
   const read = new GetItemCommand({ TableName, Key, ConsistentRead: true });
   let result;
   try {
@@ -51,5 +57,11 @@ export async function deploymentId() {
   }
   const id = result.Item?.id?.S;
   if (!isDeploymentId(id)) throw new Error("Invalid deployment");
-  return id;
+  return { id, purging: result.Item?.purging?.BOOL === true };
+}
+
+export async function deploymentId() {
+  const state = await deploymentState();
+  if (state.purging) throw new Error("Deletion in progress");
+  return state.id;
 }

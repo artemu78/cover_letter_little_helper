@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import {
-  DynamoDBClient, ScanCommand, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand, UpdateItemCommand,
+  DynamoDBClient, ScanCommand, GetItemCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
   TransactionCanceledException,
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
@@ -60,7 +60,8 @@ function stream(url: string, content?: string) {
 
 // Keep the Lambda handler and graph real. Stand in for the two external services.
 function services(t: TestContext, response: (url: string) => Response | Promise<Response> = stream, withProfile = true, extraFacts: object[] = [],
-  beforeWrite?: (items: TransactWriteItemsCommand["input"]["TransactItems"]) => void | Promise<void>) {
+  beforeWrite?: (items: TransactWriteItemsCommand["input"]["TransactItems"]) => void | Promise<void>,
+  inspect?: (records: Map<string, Record<string, AttributeValue>>) => void) {
   type Item = Record<string, AttributeValue>;
   const records = new Map<string, Item>([
     ["local", { id: { S: deploymentId } }],
@@ -77,38 +78,50 @@ function services(t: TestContext, response: (url: string) => Response | Promise<
       ...extraFacts,
     ], stories: [] }) },
   });
+  inspect?.(records);
   const read = (Key: Item) => ({ Item: records.get(Key.name.S!) });
   t.mock.method(DynamoDBClient.prototype, "send", async (command: unknown) => {
     if (command instanceof ScanCommand) {
+      if (!command.input.FilterExpression) {
+        return { Items: [...records].map(([name, item]) => ({ ...item, name: { S: name } })) };
+      }
       return { Items: [...records.values()].filter(item => item.name?.S?.startsWith("chat#")) };
     }
     if (command instanceof GetItemCommand) return read(command.input.Key!);
-    if (command instanceof UpdateItemCommand) {
-      const device = read(command.input.Key!).Item!;
-      device.reviewKey ??= command.input.ExpressionAttributeValues![":key"];
-      return { Attributes: { reviewKey: device.reviewKey } };
-    }
     if (command instanceof TransactGetItemsCommand) {
       return { Responses: command.input.TransactItems!.map(item => read(item.Get!.Key!)) };
     }
     assert.ok(command instanceof TransactWriteItemsCommand);
     await beforeWrite?.(command.input.TransactItems);
-    for (const { Put } of command.input.TransactItems!) {
-      const expected = Put?.ExpressionAttributeValues?.[":revision"]?.N;
-      if (expected !== undefined && records.get(Put!.Item!.name.S!)?.revision.N !== expected) {
-        throw new TransactionCanceledException({ $metadata: {}, message: "Stale chat revision",
-          CancellationReasons: [{ Code: "None" }, { Code: "ConditionalCheckFailed" }] });
+    for (const [index, { Put, ConditionCheck, Delete }] of command.input.TransactItems!.entries()) {
+      const condition = Put ?? ConditionCheck ?? Delete;
+      const values = condition?.ExpressionAttributeValues;
+      const name = Put?.Item?.name.S ?? ConditionCheck?.Key?.name.S ?? Delete?.Key?.name.S;
+      const current = name ? records.get(name) : undefined;
+      const expected = values?.[":revision"]?.N;
+      const stale = expected !== undefined && current?.revision?.N !== expected;
+      const expired = values?.[":now"] && Number(current?.expires.N) <= Number(values[":now"].N);
+      const inactive = name === "local" && (current?.id.S !== values?.[":id"].S ||
+        !!current?.purging?.BOOL !== !!values?.[":yes"]?.BOOL);
+      const revoked = name?.startsWith("device#") && !current;
+      if (stale || inactive || revoked || (expired && !condition?.ConditionExpression?.includes("<="))) {
+        const reasons = command.input.TransactItems!.map((_, i) => ({ Code: i === index ? "ConditionalCheckFailed" : "None" }));
+        throw new TransactionCanceledException({ $metadata: {}, message: "Stale write", CancellationReasons: reasons });
       }
     }
     const bytes = command.input.TransactItems!.reduce((sum, item) =>
       sum + Buffer.byteLength(JSON.stringify(item.Put?.Item ?? item)), 0);
     assert.ok(bytes < 4 * 1024 * 1024, "DynamoDB transaction exceeds 4 MiB");
-    for (const { Put, Update } of command.input.TransactItems!) {
+    for (const { Put, Update, Delete } of command.input.TransactItems!) {
+      if (Delete) records.delete(Delete.Key!.name.S!);
       if (Put) {
         assert.ok(Buffer.byteLength(JSON.stringify(Put.Item)) < 400 * 1024, "DynamoDB item exceeds 400 KiB");
         records.set(Put.Item!.name.S!, Put.Item!);
       }
-      if (Update) records.set(Update.Key!.name.S!, {
+      if (Update?.Key!.name.S === "local") records.get("local")!.purging = { BOOL: true };
+      else if (Update?.ExpressionAttributeValues?.[":key"]) {
+        records.get(Update.Key!.name.S!)!.reviewKey ??= Update.ExpressionAttributeValues[":key"];
+      } else if (Update) records.set(Update.Key!.name.S!, {
         revision: Update.ExpressionAttributeValues![":next"], instructions: Update.ExpressionAttributeValues![":instructions"],
       });
     }
@@ -773,12 +786,14 @@ test("Negative answers require approval, expire at day 90 and restart the clock 
   assert.equal((await first.request("profile")).version, 1);
   const approve = (chat: string, state: typeof saved) => first.request(chat + "/decisions",
     { action: "save", id: state.reviews[0].fact.id, expectedRevision: state.revision });
+  now += 1000;
   const approved = await approve(first.chat, saved);
+  assert.equal(approved.expires, saved.expires);
   assert.deepEqual(approved.letter, saved.letter);
   const profile = await first.request("profile");
   assert.equal(profile.facts.at(-1).disclosure, "Private");
   assert.equal(profile.facts.at(-1).answeredAt, start);
-  now += 89 * day;
+  now = start + 89 * day;
   const early = await create("Docker");
   assert.ok((await early.send("Начать интервью")).letter);
   now += day;
@@ -1475,6 +1490,117 @@ test("the API rejects model substitution and keeps usage reported before a strea
     if (provider === "anthropic") assert.equal(status.usage.input, 8);
   }
   assert.equal(calls.length, 2);
+});
+
+test("Confirmed deletion revokes both devices, removes records and rejects a late draft", async t => {
+  const second = "c".repeat(96);
+  let records!: Map<string, Record<string, AttributeValue>>;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const running = new Promise<void>(resolve => { started = resolve; });
+  services(t, async url => {
+    started();
+    await gate;
+    return stream(url, JSON.stringify({ letter: "A late response" }));
+  }, true, [], undefined, stored => {
+    records = stored;
+    records.set("device#" + second.slice(0, 32), { deploymentId: { S: deploymentId }, generation: { S: "two" },
+      tokenHash: { S: createHash("sha256").update(second).digest("hex") } });
+    records.set("device#pending", { deploymentId: { S: deploymentId }, codeHash: { S: "code" } });
+    records.set("profile#other", { data: { S: "other" } });
+  });
+  const api = (httpMethod: string, body?: object, bearer = token) => handler({ httpMethod, path: "/v1/applicant",
+    headers: { ...headers, Authorization: "Bearer " + bearer }, body: JSON.stringify(body) });
+  const confirmation = { confirm: true, deploymentId };
+  assert.equal((await api("DELETE", { confirm: true })).statusCode, 400);
+  assert.equal((await api("DELETE", { ...confirmation, confirm: false })).statusCode, 400);
+  assert.equal((await api("DELETE", confirmation, "d".repeat(96))).statusCode, 401);
+  assert.equal((await api("PATCH", { version: 0, instructions: "Кратко" }, second)).statusCode, 200);
+  const { send } = await letterApi({ provider: "openai", model: "example" })("SQL");
+  const pending = send("Сгенерировать сейчас");
+  await running;
+  const result = await api("DELETE", confirmation, second);
+  assert.deepEqual(JSON.parse(result.body), { deleted: true, deploymentId });
+  release();
+  await assert.rejects(pending);
+  assert.equal((await api("GET")).statusCode, 401);
+  assert.equal((await api("GET", undefined, second)).statusCode, 401);
+  assert.deepEqual([...records.keys()].sort(), ["deleted#" + deploymentId, "local", "profile#other"]);
+  const receipt = await handler({ httpMethod: "GET", path: "/health", headers: { "X-Deployment-Id": deploymentId } });
+  assert.equal(JSON.parse(receipt.body).deleted, true);
+  const fresh = await handler({ httpMethod: "GET", path: "/health", headers: {} });
+  assert.notEqual(JSON.parse(fresh.body).deploymentId, deploymentId);
+});
+
+test("A restart completes an interrupted purge before exposing a deletion receipt", async t => {
+  let interrupted = true;
+  services(t, stream, true, [], items => {
+    if (interrupted && items?.some(item => item.Delete)) {
+      interrupted = false;
+      throw new Error("Interrupted cleanup");
+    }
+  });
+  const remove = await handler({ httpMethod: "DELETE", path: "/v1/applicant", headers,
+    body: JSON.stringify({ confirm: true, deploymentId }) });
+  assert.equal(remove.statusCode, 503);
+  const health = () => handler({ httpMethod: "GET", path: "/health", headers: { "X-Deployment-Id": deploymentId } });
+  assert.equal((await health()).statusCode, 503);
+  assert.equal((await handler({ httpMethod: "GET", headers, path: "/v1/profile" })).statusCode, 503);
+  assert.equal((await handler({ httpMethod: "POST", path: "/maintenance", headers: {} })).statusCode, 200);
+  assert.equal(JSON.parse((await health()).body).deleted, true);
+});
+
+test("A sweep rechecks the deadline and revision after another device extends the chat", async t => {
+  const clock = t.mock.method(Date, "now", () => 1700000000000);
+  let extend: (() => Promise<void>) | undefined;
+  services(t, stream, true, [], async items => {
+    if (extend && items?.some(item => item.Delete)) {
+      const update = extend;
+      extend = undefined;
+      await update();
+    }
+  });
+  const { send, read, request, chat } = await letterApi()("SQL");
+  const saved = await send("Сгенерировать сейчас");
+  clock.mock.mockImplementation(() => saved.expires);
+  extend = async () => {
+    clock.mock.mockImplementation(() => saved.expires - 1);
+    await request(chat + "/letter", { expectedRevision: saved.revision, text: "Новая версия" }, "PATCH");
+    clock.mock.mockImplementation(() => saved.expires);
+  };
+  assert.equal((await handler({ httpMethod: "POST", path: "/maintenance", headers: {} })).statusCode, 200);
+  const current = await read();
+  assert.equal(current.letter.text, "Новая версия");
+  assert.equal(current.expires, saved.expires - 1 + 86400000);
+  assert.equal(current.events.at(-1).type, "done");
+});
+
+test("Restart sweeps expired chats and operation records while preserving the live chat and profile", async t => {
+  let records!: Map<string, Record<string, AttributeValue>>;
+  services(t, url => stream(url, JSON.stringify({ letter: "I am applying for the Engineer role." })),
+    true, [], undefined, stored => { records = stored; });
+  const clock = t.mock.method(Date, "now", () => 1700000000000);
+  const create = letterApi({ provider: "openai", model: "example" });
+  const old = await create("SQL");
+  const saved = await old.send("Сгенерировать сейчас");
+  await old.request("applicant", { version: 0, instructions: "Кратко" }, "PATCH");
+  clock.mock.mockImplementation(() => saved.expires - 1);
+  const live = await create("Docker");
+  const profile = await live.request("profile");
+  clock.mock.mockImplementation(() => saved.expires);
+  const expired = await handler({ httpMethod: "GET", headers, path: "/v1/" + old.chat + "/operations/" + saved.latest });
+  assert.equal(expired.statusCode, 410);
+  const edit = await handler({ httpMethod: "PATCH", headers, path: "/v1/" + old.chat + "/letter",
+    body: JSON.stringify({ expectedRevision: saved.revision, text: "Поздняя правка" }) });
+  assert.equal(edit.statusCode, 410);
+  const sweep = await handler({ httpMethod: "POST", path: "/maintenance", headers: {} });
+  assert.equal(sweep.statusCode, 200);
+  assert.equal([...records.keys()].some(key => key.includes(old.chat.slice(6))), false);
+  assert.equal((await live.read()).vacancy.description, "Docker");
+  assert.deepEqual(await live.request("profile"), profile);
+  assert.equal((await live.request("applicant")).instructions, "Кратко");
+  assert.equal((await live.request("providers/openai/consent")).approved, true);
 });
 
 test("authenticated history restores the latest live vacancy without extending its expiry", async t => {

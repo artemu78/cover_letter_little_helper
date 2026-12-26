@@ -19,6 +19,10 @@ Both modes expose the same proposed /v1 contracts. The extension binds each oper
 | PATCH /chats/{id}/letter | Save manual edit against draft revision |
 | GET /chats/{id}/operations/{operationId} | Recover operation state without repeating inference |
 
+Deletion requires a valid device token and an exact JSON body with `confirm: true` and the selected `deploymentId`. The server blocks writes, removes the deployment’s records, then returns `deleted: true` with the retired ID. The local server assigns a new ID and keeps a receipt containing only the retired ID and deletion flag. A device can verify the receipt through `GET /health` with the retired ID in `X-Deployment-Id` and no credentials. Clear local copies only after a matching confirmation.
+
+The local process calls `POST /maintenance` on the internal SAM endpoint before accepting traffic and periodically thereafter. It resumes interrupted deletion and removes expired chats after checking their stored revision and deadline. This route is internal to the local process.
+
 Example turn
 
 ```json

@@ -4,7 +4,8 @@ import {
   type Fact, type Profile, type Preview, type Story, type Proposal,
 } from "@helper/contracts";
 import { ConnectionError, profileRequest, providerRequest, savedModel, type DeviceModel } from "./connection.ts";
-import { extract, storeOriginal } from "./cv.ts";
+import { extract } from "./cv.ts";
+import { storeOriginal } from "./cv-store.ts";
 
 const changes = { addition: "Добавление", change: "Изменение", contradiction: "Противоречие" };
 
