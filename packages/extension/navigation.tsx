@@ -31,15 +31,20 @@ function useActiveTab() {
 
 type Capture = Awaited<ReturnType<typeof capture>>;
 
-export function Navigation({ id, token, ready }: { id: string; token: string; ready: boolean }) {
-  const tab = useActiveTab();
-  if (!tab) return null;
-  return <VacancyChat key={tab.id + "/" + tab.url} tab={tab} id={id} token={token} ready={ready} />;
+interface NavigationProps {
+  id: string;
+  token: string;
+  ready: boolean;
+  simulated: boolean;
 }
 
-function VacancyChat({ tab, id, token, ready }: {
-  tab: chrome.tabs.Tab; id: string; token: string; ready: boolean;
-}) {
+export function Navigation(props: Readonly<NavigationProps>) {
+  const tab = useActiveTab();
+  if (!tab) return null;
+  return <VacancyChat key={tab.id + "/" + tab.url} tab={tab} {...props} />;
+}
+
+function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationProps & { tab: chrome.tabs.Tab }>) {
   const identity = identify(tab.url);
   const [history, setHistory] = useState<ChatSummary[]>([]);
   const [chat, setChat] = useState<ChatSummary>();
@@ -194,7 +199,7 @@ function VacancyChat({ tab, id, token, ready }: {
         <input id="employer" maxLength={300} value={employer} onChange={event => setEmployer(event.target.value)} />
         <button type="submit" disabled={busy || !isVacancy(vacancy)}>Создать чат</button>
       </form>}
-    {chat && ready && <Conversation key={chat.id} id={id} token={token} chat={chat}
+    {chat && ready && <Conversation key={chat.id} id={id} token={token} chat={chat} simulated={simulated}
       windowId={tab.windowId} onActivity={updateActivity}
       onExpired={() => {
         setHistory(items => items.filter(item => item.id !== chat.id));

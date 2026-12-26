@@ -1,9 +1,11 @@
 import { ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { isVacancy, type ChatSummary, isSelection, isProviderKey, type Chat, type Event, type Message, type Turn, type Profile } from "@helper/contracts";
+import { interview, legacyPrompt } from "./interview.ts";
+import {
+  languages, simulatorLanguages, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  type Chat, type Event, type Message, type Turn, type Profile,
+} from "@helper/contracts";
 import { hasConsent } from "./consent.ts";
 import { readProfile } from "./profile-store.ts";
 import { complete, ProviderFailure } from "./providers.ts";
@@ -11,7 +13,6 @@ import { db, TableName } from "./database.ts";
 import type { authorize } from "./devices.ts";
 
 type Session = NonNullable<Awaited<ReturnType<typeof authorize>>>;
-const interviewPrompt = readFileSync(join(import.meta.dirname, "interview.md"), "utf8");
 type Update = Omit<Event, "chatId" | "operationId" | "sequence">;
 interface Operation {
   turn: Turn;
@@ -53,15 +54,22 @@ function addUsage(chat: Chat, update: Update) {
   }
 }
 
+function validLanguages(value?: LanguageChoices) {
+  return value && typeof value === "object" && Object.keys(value).length === 2 &&
+    typeof value.interview === "string" && Object.hasOwn(languages, value.interview) &&
+    typeof value.letter === "string" && Object.hasOwn(languages, value.letter);
+}
+
 function parseTurn(body: unknown): Turn | undefined {
   if (!body || typeof body !== "object") return;
-  const { operationId, expectedRevision, text, action, retryOf, selection } = body as Turn;
+  const { operationId, expectedRevision, text, action, retryOf, selection, languages } = body as Turn;
   if (typeof operationId !== "string" || !/^[\w-]{1,64}$/.test(operationId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       typeof text !== "string" || !text.trim() || text.length > 2000) return;
-  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection"].includes(key))) return;
+  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages"].includes(key))) return;
+  if (languages !== undefined && !validLanguages(languages)) return;
   if (selection !== undefined && !isSelection(selection)) return;
-  const fields = { operationId, expectedRevision, text, selection };
+  const fields = { operationId, expectedRevision, text, selection, languages };
   if (action === "answer" && retryOf === undefined) return { ...fields, action };
   if (action === "retry" && typeof retryOf === "string" && /^[\w-]{1,64}$/.test(retryOf)) {
     return { ...fields, action, retryOf };
@@ -86,7 +94,13 @@ function replay(chat: Chat, op: Operation, turn: Turn | undefined, chatId: strin
 
 async function validateProvider(session: Session, chat: Chat, turn: Turn, providerKey?: string) {
   const invalid = { status: 400, data: { error: "invalid" } };
-  if (!turn.selection) return providerKey === undefined ? undefined : invalid;
+  if (!turn.selection) {
+    const choices = turn.languages ?? chat.languages;
+    if (chat.vacancy && choices && !Object.hasOwn(simulatorLanguages, choices.interview)) {
+      return { status: 400, data: { error: "unsupportedLanguage" } };
+    }
+    return providerKey === undefined ? undefined : invalid;
+  }
   if (!isProviderKey(providerKey)) return invalid;
   const prompt = [session.preferences.instructions, turn.text, turn.selection.model,
     JSON.stringify(chat.vacancy ?? {}), ...chat.messages.map(message => message.text)];
@@ -216,12 +230,14 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     op.events = next.events;
   }
 
-  const instructions = profile ? interviewPrompt + "\n" + JSON.stringify({
-    vacancy: chat.vacancy, instructions: session.preferences.instructions, facts: profile.facts, stories: profile.stories,
-  }) : "";
-  const generate = (messages: Message[]) => turn.selection
-    ? complete(turn.selection, providerKey!, messages, instructions, emit)
-    : simulate(messages, emit);
+  const generate = (messages: Message[]) => {
+    if (chat.vacancy && profile) return interview(chat, turn, profile, session.preferences.instructions, emit, providerKey);
+    if (!turn.selection) return simulate(messages, emit);
+    const instructions = JSON.stringify({
+      instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
+    });
+    return complete(turn.selection, providerKey!, messages, legacyPrompt + "\n" + instructions, emit);
+  };
   let failure: Update | undefined;
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
@@ -257,8 +273,8 @@ export async function conversation(session: Session, chatId: string, operationId
 
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
-  const profile = turn.selection ? await readProfile(session) : undefined;
-  if (profile && !profile.version) return { status: 403, data: { error: "profileRequired" } };
+  const profile = turn.selection || chat.vacancy ? await readProfile(session) : undefined;
+  if (turn.selection && !profile?.version) return { status: 403, data: { error: "profileRequired" } };
   if (profile && providerKey && JSON.stringify(profile).includes(providerKey)) {
     return { status: 400, data: { error: "invalid" } };
   }

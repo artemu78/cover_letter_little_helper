@@ -68,6 +68,7 @@ export async function verify(id: string) {
   const health: unknown = await request(healthPath);
   if (!isLocalHealth(health)) throw new ConnectionError("Несовместимый сервер. Проверьте режим и версию.");
   if (health.deploymentId !== id) throw new ConnectionError("Идентификатор сервера не совпадает. Проверьте данные в терминале.");
+  return health;
 }
 
 export async function pair(id: string, code: string) {

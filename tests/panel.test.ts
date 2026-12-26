@@ -6,7 +6,7 @@ import { endpoint } from "../packages/contracts/health.ts";
 test("Chrome restores a paired device and asks to pair again after a 401", async t => {
   const { browser, panelUrl } = await launchExtension(t);
   const deploymentId = "7c4c619e-d87a-444e-a916-eac2623d38c0";
-  const health = { version: 1, mode: "local", deploymentId, capabilities: ["health"] };
+  const health = { version: 1, mode: "local", deploymentId, capabilities: ["health", "interview"] };
   const token = "b".repeat(96);
   const paths: string[] = [];
   let revoked = false;
@@ -16,6 +16,9 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   let redirect = false;
   let wrongTarget = false;
   let conflict = false;
+  let olderBackend = false;
+  let restoredLanguages: import("../packages/contracts/chat.ts").LanguageChoices | undefined;
+  let staleReceipt = false;
   await browser.route("https://127.0.0.1:3443/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -24,6 +27,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
     assert.equal(headers.cookie, undefined);
     if (path === "/health") {
       assert.equal(headers.authorization, undefined);
+      if (olderBackend) return route.fulfill({ json: { ...health, capabilities: ["health"] } });
       return route.fulfill({ json: wrongTarget ? { ...health, deploymentId: "7c4c619e-d87a-444e-a916-eac2623d38c1" } : health });
     }
     assert.equal(headers["x-deployment-id"], deploymentId);
@@ -49,7 +53,13 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
         return route.fulfill({ status: 404, json: { error: "unknown" } });
       }
       const turn = turns.at(-1)!;
-      const done = turn.action === "retry";
+      if (staleReceipt && path.includes("/operations/")) {
+        return route.fulfill({ json: {
+          turn: turns[0], latest: turn.operationId, languages: restoredLanguages, revision: 3,
+          messages: [], events: [{ type: "error", sequence: 0 }],
+        } });
+      }
+      const done = staleReceipt || turn.action === "retry";
       const events = [
         { chatId, operationId: turn.operationId, sequence: 0, type: "progress" },
         { chatId, operationId: turn.operationId, sequence: 1, type: done ? "done" : "error", uncertain: !done },
@@ -58,7 +68,7 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
         return route.fulfill({ contentType: "application/x-ndjson", body: events.map(e => JSON.stringify(e)).join("\n") + "\n" });
       }
       return route.fulfill({ json: {
-        events, turn, revision: done ? 3 : 1, calls: turns.length,
+        events, turn, revision: done ? 3 : 1, calls: turns.length, languages: restoredLanguages,
         messages: [{ role: "applicant", text: turn.text }],
       } });
     }
@@ -133,9 +143,37 @@ test("Chrome restores a paired device and asks to pair again after a 401", async
   assert.equal(await message.inputValue(), "Мой черновик");
   rejectTurn = true;
   await send.click();
+  const letter = page.getByLabel("Язык письма");
+  await letter.selectOption("fr");
   await checkStatus.click();
   await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(await letter.inputValue(), "fr");
   assert.equal(await message.inputValue(), "Мой черновик");
+  rejectTurn = false;
+  olderBackend = true;
+  await send.click();
+  await page.getByText(/Обновите локальный сервер/).waitFor();
+  assert.equal(turns.length, 4);
+  olderBackend = false;
+  restoredLanguages = { interview: "de", letter: "es" };
+  await page.reload();
+  await page.getByText(/Выберите русский/).waitFor();
+  const interview = page.getByLabel("Язык интервью");
+  assert.equal(await interview.inputValue(), "de");
+  assert.equal(await letter.inputValue(), "es");
+  assert.equal(await send.isDisabled(), true);
+  await interview.selectOption("ru");
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(await letter.inputValue(), "es");
+  staleReceipt = true;
+  restoredLanguages = { interview: "en", letter: "de" };
+  const latest = page.waitForResponse(response => response.url().endsWith("/v1/chats/one"));
+  await send.click();
+  await latest;
+  await page.getByText("Ответ сохранён").waitFor();
+  assert.equal(await interview.inputValue(), "en");
+  assert.equal(await letter.inputValue(), "de");
+  assert.equal(await retry.count(), 0);
   conflict = true;
   await instructions.fill("Черновик");
   await page.getByRole("button", { name: "Сохранить" }).click();

@@ -108,7 +108,7 @@ function Panel() {
       <ModelSettings key={id} id={id.trim()} token={draft.token} onSelection={setModel} />
       <ProfileSection key={id} id={id.trim()} token={draft.token} model={model} onLoad={setProfile} />
       {model && !profile?.version && <p>Одобрите профиль опыта, чтобы начать интервью.</p>}
-      <Navigation key={id} id={id.trim()} token={draft.token} ready={!model || !!profile?.version} />
+      <Navigation key={id} id={id.trim()} token={draft.token} ready={!model || !!profile?.version} simulated={!model} />
     </>}
     <aside>Проверка бесплатна. Запросы к ИИ оплачиваются отдельно по тарифу провайдера.</aside>
   </>;
