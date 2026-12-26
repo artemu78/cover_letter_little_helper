@@ -411,7 +411,10 @@ export async function conversation(session: Session, chatId: string, operationId
   // Only legacy clients can start a chat implicitly. A stale vacancy turn must
   // never recreate a swept chat, even if the original revision was zero.
   if (!data && (turn.expectedRevision !== 0 || isDeploymentId(chatId))) return missing;
+  return acceptTurn(session, chatId, chat, turn, attempt, providerKey);
+}
 
+async function acceptTurn(session: Session, chatId: string, chat: Chat, turn: Turn, attempt: string, providerKey?: string) {
   const rejected = await validateProvider(session, chat, turn, providerKey);
   if (rejected) return rejected;
   const profile = turn.selection || chat.vacancy ? await readProfile(session) : undefined;
@@ -419,6 +422,8 @@ export async function conversation(session: Session, chatId: string, operationId
   if (profile && providerKey && JSON.stringify(profile).includes(providerKey)) {
     return { status: 400, data: { error: "invalid" } };
   }
+  const now = Date.now();
+  if (chat.expires && chat.expires <= now) return { status: 410, data: { error: "expired" } };
   if (!await canStart(chatId, chat, turn, now)) return conflict;
   if (!fitsTurn(chat, turn, profile)) return historyFull;
   const op = await startOperation(session, chatId, chat, turn, attempt, now);

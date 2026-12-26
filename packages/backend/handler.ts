@@ -131,6 +131,23 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   return reply(404, { error: "unknown" });
 }
 
+async function healthResponse(id: string, target: string) {
+  const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
+  if (target !== id && isDeploymentId(target) && await deleted(target)) {
+    return reply(200, { ...health, deploymentId: target, deleted: true });
+  }
+  return reply(200, health);
+}
+
+function failure(error: unknown) {
+  if (error instanceof TransactionCanceledException) {
+    const reasons = error.CancellationReasons;
+    if (reasons?.[0]?.Code === "ConditionalCheckFailed" || reasons?.[1]?.Code === "ConditionalCheckFailed") return unauthorized();
+    if (reasons?.some(reason => reason.Code === "ConditionalCheckFailed")) return conflict();
+  }
+  return reply(503, { error: "unavailable" });
+}
+
 export async function handler(event: Request) {
   try {
     const { id, purging } = await deploymentState();
@@ -141,12 +158,7 @@ export async function handler(event: Request) {
     if (purging) return reply(503, { error: "unavailable" });
     const input = Object.fromEntries(Object.entries(event.headers).map(([key, value]) => [key.toLowerCase(), value]));
     if (event.httpMethod === "GET" && event.path === "/health") {
-      const health: Health = { version: 1, mode: "local", deploymentId: id, capabilities: ["health", "interview", "letter"] };
-      const target = input["x-deployment-id"];
-      if (target !== id && isDeploymentId(target) && await deleted(target)) {
-        return reply(200, { ...health, deploymentId: target, deleted: true });
-      }
-      return reply(200, health);
+      return await healthResponse(id, input["x-deployment-id"]);
     }
     if (input["x-deployment-id"] !== id) return unauthorized();
     let body: unknown;
@@ -157,11 +169,6 @@ export async function handler(event: Request) {
     }
     return await dispatch({ ...event, headers: input }, id, input.authorization, body);
   } catch (error) {
-    if (error instanceof TransactionCanceledException) {
-      const reasons = error.CancellationReasons;
-      if (reasons?.[0]?.Code === "ConditionalCheckFailed" || reasons?.[1]?.Code === "ConditionalCheckFailed") return unauthorized();
-      if (reasons?.some(reason => reason.Code === "ConditionalCheckFailed")) return conflict();
-    }
-    return reply(503, { error: "unavailable" });
+    return failure(error);
   }
 }

@@ -1,12 +1,11 @@
 import { Navigation } from "./navigation.tsx";
 import { ModelSettings } from "./model.tsx";
 import { ProfileSection } from "./profile.tsx";
-import type { DeviceModel } from "./connection.ts";
 import type { Profile } from "@helper/contracts";
 import { useEffect, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { endpoint, isDeploymentId } from "@helper/contracts";
-import { clearDeployment, ConnectionError, DeletedDeployment, deleteApplicant, key, pair, preferences, savedTarget, verify, type Draft } from "./connection.ts";
+import { clearDeployment, ConnectionError, DeletedDeployment, deleteApplicant, key, pair, preferences, savedTarget, verify, type Draft, type DeviceModel } from "./connection.ts";
 
 function Panel() {
   const [id, setId] = useState("");
