@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  chatsPath, endpoint, operationPath, languages, simulatorLanguages, type Language, type LanguageChoices,
+  decisions, supportsSimulation, type Decision, generateNow, chatsPath, endpoint, operationPath, languages, simulatorLanguages, type Language, type LanguageChoices,
   type Event, type Status, type Turn, type Chat, type ChatSummary,
 } from "@helper/contracts";
+import { Letter } from "./letter.tsx";
 import { savedModel, verify } from "./connection.ts";
 
 const failures = {
@@ -24,13 +25,13 @@ interface Draft {
   retry?: boolean;
 }
 
-export function Conversation({ id, token, chat, windowId, onActivity, onExpired, simulated }: Readonly<{
-  id: string; token: string; chat: ChatSummary; windowId: number;
+export function Conversation({ id, token, chat, tab, onActivity, onExpired, simulated }: Readonly<{
+  id: string; token: string; chat: ChatSummary; tab: chrome.tabs.Tab;
   simulated: boolean;
   onActivity: (expires: number) => void; onExpired: () => void;
 }>) {
   const chatId = chat.id;
-  const key = endpoint + "/" + id + "/conversation/" + windowId + "/" + chatId;
+  const key = endpoint + "/" + id + "/conversation/" + tab.windowId + "/" + chatId;
   const [status, setStatus] = useState<Chat | Status>();
   const [edits, setEdits] = useState<Partial<LanguageChoices>>({});
   const [text, setText] = useState("");
@@ -43,12 +44,13 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
   const submitted = status && "turn" in status && status.active === status.turn.operationId
     ? status.turn.languages : undefined;
   const choices: LanguageChoices = { interview: "auto", letter: "auto", ...status?.languages, ...submitted, ...edits };
-  const unsupported = simulated && !Object.hasOwn(simulatorLanguages, choices.interview);
+  const unsupported = simulated && !supportsSimulation(choices, !!status?.vacancy);
   const blocked = busy || unsupported;
+  const decision = status?.decision?.kind;
 
-  async function request(path: string, turn?: Turn, apiKey?: string) {
+  async function request(path: string, turn?: Turn | { text: string; expectedRevision: number }, apiKey?: string) {
     const response = await fetch(endpoint + path, {
-      method: turn ? "POST" : "GET",
+      method: path.endsWith("/letter") ? "PATCH" : turn ? "POST" : "GET",
       headers: {
         "Content-Type": "application/json", "X-Deployment-Id": id, Authorization: "Bearer " + token,
         ...(apiKey && { "X-Provider-Key": apiKey }),
@@ -67,6 +69,24 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
     if (response.status === 404) return response;
     if (!response.ok) throw new Error("Сервер недоступен.");
     return response;
+  }
+
+  async function saveLetter(text: string) {
+    if (!status || running.current) throw new Error("Проверьте статус чата.");
+    running.current = true;
+    setBusy(true);
+    try {
+      await verify(id);
+      const response = await request(chatsPath + chatId + "/letter", { text, expectedRevision: status.revision });
+      if (!response.ok) throw new Error("Чат изменился.");
+      const saved = await response.json() as Chat | Status;
+      if (!mounted.current) return;
+      setStatus(saved);
+      onActivity(saved.expires);
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
   }
 
   async function clearPending(operationId: string, rejected = false) {
@@ -211,17 +231,18 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
     return () => { mounted.current = false; };
   }, []);
 
-  function answer(value: string) {
-    void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0, text: value });
+  function answer(value: string, decision?: Decision) {
+    void run({ action: "answer", operationId: crypto.randomUUID(), expectedRevision: status?.revision ?? 0,
+      text: value, decision });
   }
 
   function language(field: keyof LanguageChoices, label: string) {
-    const options = simulated && field === "interview" ? simulatorLanguages : languages;
+    const options = simulated && (field === "interview" || status?.vacancy) ? simulatorLanguages : languages;
     return <label>{label}
       <select value={choices[field]} disabled={busy} onChange={event =>
         setEdits({ ...edits, [field]: event.target.value as Language })}>
-        {unsupported && field === "interview" &&
-          <option value={choices.interview} disabled>{languages[choices.interview]}</option>}
+        {!Object.hasOwn(options, choices[field]) &&
+          <option value={choices[field]} disabled>{languages[choices[field]]}</option>}
         {Object.entries(options).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
       </select>
     </label>;
@@ -232,8 +253,14 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
     if (status && "events" in status && status.events.at(-1)?.type === "error") {
       return <button type="button" disabled={blocked} onClick={() => void run({
         action: "retry", operationId: crypto.randomUUID(), expectedRevision: status.revision,
-        retryOf: status.turn.operationId, text: status.turn.text,
+        retryOf: status.turn.operationId, text: status.turn.text, decision: status.turn.decision,
       })}>Повторить</button>;
+    }
+    if (decision && decision !== "question") {
+      return <div className="decisions">{Object.entries(decisions[decision]).map(([action, label]) =>
+        <button key={action} type="button" disabled={blocked} onClick={() => answer(label, action as Decision)}>
+          {label}
+        </button>)}</div>;
     }
     return <form onSubmit={event => {
       event.preventDefault();
@@ -245,6 +272,8 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
         <button type="button" disabled={blocked || !!text.trim()} onClick={() => answer("Да")}>Подтвердить</button>
         <button type="button" disabled={blocked || !!text.trim()} onClick={() => answer("Нет")}>Не подтверждаю</button>
       </div>}
+      {!status?.letter && status?.vacancy && <button type="button" disabled={blocked || !!text.trim()}
+        onClick={() => answer(generateNow)}>{generateNow}</button>}
       <label htmlFor="message">Сообщение</label>
       <textarea id="message" value={text} maxLength={2000} disabled={busy} required
         onChange={event => {
@@ -252,7 +281,9 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
           setText(value);
           void navigator.locks.request(key, () => chrome.storage.session.set({ [key]: { text: value } }));
         }} />
-      <button type="submit" disabled={blocked || !text.trim()}>Отправить</button>
+      <button type="submit" disabled={blocked || !text.trim()}>
+        {status?.letter && !decision ? "Изменить письмо" : "Отправить"}
+      </button>
       {status?.interview?.current && <button type="button" disabled={blocked || !!text.trim()}
         onClick={() => answer("Пропустить")}>Пропустить</button>}
     </form>;
@@ -272,6 +303,9 @@ export function Conversation({ id, token, chat, windowId, onActivity, onExpired,
     {status?.usage ? <small>Токены · вход {status.usage.input ?? "—"} · выход {status.usage.output ?? "—"} · из кэша {status.usage.cached ?? "—"}
       {status.usage.incomplete.length > 0 && " · данные неполные"}</small> :
       status && status.calls > 0 && <small>Вызовов симулятора: {status.calls}</small>}
+    {status?.warning && <p role="alert">{status.warning}</p>}
+    {status?.letter && status.vacancy && <Letter key={status.letter.operationId} tab={tab} chat={chat}
+      saved={status.letter.text} busy={busy} onSave={saveLetter} />}
     {actions()}
   </section>;
 }

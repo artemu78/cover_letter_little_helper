@@ -1,8 +1,8 @@
 import { db, deploymentId } from "./database.ts";
 import { authorize, redeem } from "./devices.ts";
-import { conversation, createChat, history, restoreChat } from "./conversation.ts";
+import { conversation, editLetter, createChat, history, restoreChat } from "./conversation.ts";
 import { profileRequest } from "./profile.ts";
-import { chatRoute, chatDetail, chatCollection, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
+import { letterRoute, chatRoute, chatDetail, chatCollection, applicantPath, isPreferences, pairPath, providerRoute, profilePaths, isProvider, isProviderKey, type Health } from "@helper/contracts";
 import { consentKey, hasConsent } from "./consent.ts";
 import { catalog, ProviderFailure } from "./providers.ts";
 import { TransactWriteItemsCommand, TransactionCanceledException } from "@aws-sdk/client-dynamodb";
@@ -50,7 +50,8 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   const route = chatRoute.exec(event.path);
   const providerRequest = providerRoute.exec(event.path);
   const detail = chatDetail.exec(event.path);
-  if (!detail && event.path !== chatCollection && !route && !providerRequest &&
+  const letter = letterRoute.exec(event.path);
+  if (!letter && !detail && event.path !== chatCollection && !route && !providerRequest &&
       event.path !== applicantPath && !profilePaths.includes(event.path)) {
     return reply(404, { error: "unknown" });
   }
@@ -63,6 +64,11 @@ async function dispatch(event: Request, id: string, authorization: string | unde
   }
   if (detail && event.httpMethod === "GET") {
     const result = await restoreChat(detail[1]);
+    return reply(result.status, result.data);
+  }
+  if (letter) {
+    if (event.httpMethod !== "PATCH") return reply(404, { error: "unknown" });
+    const result = await editLetter(session, letter[1], body);
     return reply(result.status, result.data);
   }
   if (profilePaths.includes(event.path)) {

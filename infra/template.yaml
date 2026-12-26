@@ -96,6 +96,11 @@ Resources:
           Properties:
             Path: /v1/chats/{chatId}
             Method: GET
+        EditLetter:
+          Type: Api
+          Properties:
+            Path: /v1/chats/{chatId}/letter
+            Method: PATCH
         Turn:
           Type: Api
           Properties:

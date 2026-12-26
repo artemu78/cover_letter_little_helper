@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { profilePath, previewPath, approvePath, exportPath } from "../packages/contracts/health.ts";
-import { chatCollection, chatDetail, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
+import { chatCollection, chatDetail, letterRoute, chatRoute, operationPath, providerRoute, type Status, type Event, applicantPath, endpoint, healthPath, isLocalHealth, pairPath } from "../packages/contracts/health.ts";
 
 const address = new URL(endpoint);
 const samAddress = new URL("http://127.0.0.1:3300");
@@ -29,6 +29,7 @@ function samPath(method: string, url: string) {
   const provider = providerRoute.exec(url);
   if (provider && (method === "POST" || (method === "GET" && provider[2] === "consent"))) return url;
   if (method === "GET" && chatDetail.test(url)) return url;
+  if (method === "PATCH" && letterRoute.test(url)) return url;
   const route = chatRoute.exec(url);
   if (!route) return routes.get(method + " " + url);
   const chatId = encodeURIComponent(route[1]);

@@ -200,7 +200,7 @@ function VacancyChat({ tab, id, token, ready, simulated }: Readonly<NavigationPr
         <button type="submit" disabled={busy || !isVacancy(vacancy)}>Создать чат</button>
       </form>}
     {chat && ready && <Conversation key={chat.id} id={id} token={token} chat={chat} simulated={simulated}
-      windowId={tab.windowId} onActivity={updateActivity}
+      tab={tab} onActivity={updateActivity}
       onExpired={() => {
         setHistory(items => items.filter(item => item.id !== chat.id));
         select();

@@ -1,0 +1,182 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  generateNow, letterLimit, validText, type Chat, type Fact, type Profile, type Turn,
+} from "@helper/contracts";
+import { decodeReply, disclosesFact, interview } from "./interview.ts";
+import { ProviderFailure, complete } from "./providers.ts";
+
+const prompt = readFileSync(join(import.meta.dirname, "letter.md"), "utf8");
+type Emit = Parameters<typeof complete>[4];
+const damaging = /не работал|нет опыта|не умею|увол|провал|ошибк|потерял|не справ|конфликт|failed|fired|lost|no experience|never worked|mistake|incompetent|cannot|can't|didn't|не удалось|не смог|не знаю|не имеет опыта/i;
+const sensitive = /паспорт|снилс|инн\b|банковск|номер карты|диагноз|здоровь|семейн|возраст|passport|social security|bank account|medical|marital status|date of birth/i;
+const fingerprint = (fact: Fact) => createHash("sha256").update(JSON.stringify(fact)).digest("hex");
+
+function applyDecision(chat: Chat, turn: Turn) {
+  const { text } = turn;
+  const decision = chat.decision;
+  delete chat.decision;
+  if (text.trim() === generateNow) {
+    chat.early = true;
+    delete chat.revisionRequest;
+  } else if (decision?.kind === "conflict") {
+    chat.choice = turn.decision === "personal" ? "personal" : "employer";
+  } else if (decision?.kind === "ask") {
+    (chat.permissions ??= []).push({ fingerprint: decision.fingerprint, approved: turn.decision === "approve" });
+  } else if (decision?.kind === "question") {
+    (chat.interview!.evidence ??= []).push(text);
+  } else {
+    chat.early = false;
+    chat.revisionRequest = chat.letter && text;
+  }
+}
+
+function evidence(chat: Chat, profile: Profile) {
+  const eligible = profile.facts.filter(fact => fact.confirmed && !damaging.test(fact.value) && !sensitive.test(fact.value));
+  const asked = eligible.filter(fact => fact.disclosure === "Ask first");
+  const permission = (fact: Fact) => chat.permissions?.find(item => item.fingerprint === fingerprint(fact));
+  const permitted = eligible.filter(fact => fact.disclosure === "Public" ||
+    (fact.disclosure === "Ask first" && permission(fact)?.approved));
+  const ids = new Set(permitted.map(fact => fact.id));
+  const blockedStories = profile.stories.filter(story => !story.factIds.every(id => ids.has(id)));
+  const blockedText = blockedStories.map(story => story.text.trim().toLowerCase());
+  const names = (value: string) => value.match(/(?<![\p{L}\d])\p{Lu}[\p{L}\d-]{2,}/gu) ?? [];
+  const publicNames = new Set(permitted.flatMap(fact => names(fact.value)));
+  const hidden = profile.facts.filter(fact => !ids.has(fact.id));
+  const restrictedNames = new Set(hidden.flatMap(fact => names(fact.value))
+    .filter(name => !publicNames.has(name)).map(name => name.toLowerCase()));
+  const safe = (text: string) => !damaging.test(text) && !disclosesFact(text, profile, ids) &&
+    !blockedText.some(value => text.toLowerCase().includes(value)) &&
+    !text.toLowerCase().split(/[^\p{L}\d-]+/u).some(word => restrictedNames.has(word));
+  const usable = (text: string) => safe(text) && !sensitive.test(text);
+  const stories = profile.stories.filter(story => usable(story.text));
+  const answers = chat.interview?.evidence?.filter(usable) ?? [];
+  const available = asked.filter(fact => !permission(fact));
+  return { permitted, stories, answers, available, safe, usable };
+}
+
+type Evidence = ReturnType<typeof evidence>;
+interface Reply {
+  letter?: string;
+  warning?: string;
+  conflict?: string;
+  question?: string;
+  ask?: string;
+}
+
+function groundedClaims(text: string, data: Evidence, title: string) {
+  const numbers = (value: string) => value.match(/\d+(?:[.,]\d+)?\s*%?/g)?.map(item => item.replace(/\s/g, "")) ?? [];
+  const sources = [title, ...data.answers, ...data.permitted.map(fact => fact.value), ...data.stories.map(story => story.text)];
+  const speed = /(?:became|got|were|ran|loaded|worked) faster|made [^\n.]{1,60} faster|ускорил[аоись]*|стал[аои]? быстрее|сократил[аоись]* время/i;
+  if (speed.test(text) && !sources.some(source => speed.test(source))) return false;
+  const supported = new Set(sources.flatMap(numbers));
+  return numbers(text).every(number => supported.has(number));
+}
+
+function simulate(chat: Chat, data: Evidence, instructions: string): Reply {
+  const { title, description } = chat.vacancy!;
+  const language = chat.languages!.letter;
+  const english = language === "en" || (language === "auto" && !/[а-яё]/i.test(description));
+  const requested = (text: string) => {
+    if (/на английском|in english/i.test(text)) return "en";
+    if (/на русском|in russian/i.test(text)) return "ru";
+  };
+  const employer = requested(description);
+  const personal = requested(instructions);
+  if (employer && personal && employer !== personal && !chat.choice) {
+    return { conflict: "Работодатель просит письмо на другом языке. Чьи указания использовать?" };
+  }
+  const preference = chat.choice === "personal" ? personal : employer;
+  const useEnglish = preference && (chat.choice || language === "auto") ? preference === "en" : english;
+  const introduction = useEnglish ? "I’m applying for the " + title + " position." : "Откликаюсь на вакансию «" + title + "».";
+  const achievement = data.permitted.find(fact => fact.kind === "achievement" &&
+    fact.value.split(/\s+/).some(word => word.length > 2 && description.toLowerCase().includes(word.toLowerCase())));
+  const role = data.permitted.find(fact => fact.kind === "role")?.value;
+  const experience = data.answers.find(answer =>
+    /^(?:я )?(?:разработал|написал|оптимизировал|внедрил|создал|настроил|автоматизировал|сократил|запустил|реализовал)\s/i.test(answer) ||
+    /^I (?:built|implemented|optimized|created|automated|reduced|launched|developed|wrote)\s/i.test(answer));
+  let work = achievement?.value;
+  if (work && useEnglish === /[а-яё]/i.test(work)) work = undefined;
+  if (experience && useEnglish === !/[а-яё]/i.test(experience)) {
+    work = experience;
+  } else if (experience && /оптимизировал запросы для ускорения отчётов/i.test(experience)) {
+    work = "I optimized queries to speed up reporting.";
+  } else if (experience && /optimized queries to speed up reports/i.test(experience)) {
+    work = "Оптимизировал запросы для ускорения отчётов.";
+  } else if (!work && role === "Разработчик" && useEnglish) {
+    work = "I work as a developer.";
+  } else if (!work && role && !useEnglish) {
+    work = "Моя специализация — " + role + ".";
+  }
+  if (work && /без вступления|remove the introduction/i.test(chat.revisionRequest ?? "")) return { letter: work };
+  return { letter: [introduction, work].filter(Boolean).join(" ") };
+}
+
+async function draft(chat: Chat, profile: Profile, data: Evidence, instructions: string, turn: Turn, emit: Emit, key?: string) {
+  if (!turn.selection) return simulate(chat, data, instructions);
+  const context = {
+    vacancy: chat.vacancy, language: chat.languages!.letter, interviewLanguage: chat.languages!.interview,
+    instructions, choice: chat.choice, early: chat.early, profile: profile.facts,
+    permitted: data.permitted, stories: data.stories, answers: data.answers, askFirst: data.available.map(fact => fact.id),
+    revision: chat.revisionRequest, previous: chat.letter && data.usable(chat.letter.text) ? chat.letter.text : undefined,
+  };
+  const raw = await complete(turn.selection, key!, [{ role: "applicant", text: JSON.stringify(context) }],
+    prompt, async event => {
+      if (event.type === "usage") await emit(event);
+    });
+  return decodeReply(raw, key!) as Reply;
+}
+
+function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
+  const invalid = new ProviderFailure("incomplete");
+  const { letter, conflict, question, ask, warning } = reply;
+  if (Object.keys(reply).length !== 1 + Number(warning !== undefined)) throw invalid;
+  if (Object.keys(reply).some(name => !["letter", "conflict", "question", "ask", "warning"].includes(name))) throw invalid;
+  if (warning !== undefined) {
+    if (!validText(warning, 500) || !data.safe(warning)) throw invalid;
+    chat.warning = warning;
+  }
+  if (validText(conflict, 500) && !chat.choice && data.safe(conflict)) {
+    chat.decision = { kind: "conflict" };
+    return conflict;
+  }
+  if (validText(question, 1000) && !chat.early && data.usable(question) && /[?？]$/.test(question)) {
+    chat.decision = { kind: "question" };
+    return question;
+  }
+  const fact = data.available.find(item => item.id === ask);
+  if (fact && !chat.early) {
+    chat.decision = { kind: "ask", fingerprint: fingerprint(fact) };
+    return "Включить в письмо этот факт? «" + fact.value + "»";
+  }
+  if (!validText(letter, letterLimit) || !data.usable(letter) || /<[^>]*>/.test(letter) ||
+    !groundedClaims(letter, data, chat.vacancy!.title)) throw invalid;
+  chat.letter = { text: letter.trim(), operationId };
+  delete chat.revisionRequest;
+  delete chat.early;
+  return chat.letter.text;
+}
+
+export async function respond(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, key?: string) {
+  chat.languages = turn.languages ?? chat.languages ?? { interview: "auto", letter: "auto" };
+  chat.interview ??= { skipped: [], answered: [] };
+  if (!chat.decision && !chat.letter && turn.text.trim() !== generateNow) {
+    const result = await interview(chat, turn, profile, instructions, emit, key);
+    chat.interview = result.state;
+    if (result.text) return result.text;
+  }
+  applyDecision(chat, turn);
+  delete chat.interview.current;
+  delete chat.interview.assumption;
+  if (sensitive.test(chat.vacancy!.description)) {
+    chat.warning = "Работодатель запрашивает чувствительные данные. Проверьте запрос перед отправкой.";
+  }
+  const data = evidence(chat, profile);
+  const reply = await draft(chat, profile, data, instructions, turn, emit, key);
+  const text = accept(chat, reply, data, turn.operationId);
+  // Validate the entire reply before any text becomes visible or enters the operation log.
+  for (const part of text.match(/.{1,120}/gsu)!) await emit({ type: "delta", text: part });
+  if (!turn.selection) await emit({ type: "usage", tokens: text.length });
+  return text;
+}

@@ -1,11 +1,12 @@
 import { ScanCommand, type AttributeValue, TransactGetItemsCommand, TransactWriteItemsCommand, type TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { setTimeout as delay } from "node:timers/promises";
-import { interview, legacyPrompt } from "./interview.ts";
+import { legacyPrompt } from "./interview.ts";
 import {
-  languages, simulatorLanguages, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
+  decisions, letterLimit, validText, languages, supportsSimulation, isVacancy, isSelection, isProviderKey, type LanguageChoices, type ChatSummary,
   type Chat, type Event, type Message, type Turn, type Profile,
 } from "@helper/contracts";
+import { respond } from "./letter.ts";
 import { hasConsent } from "./consent.ts";
 import { readProfile } from "./profile-store.ts";
 import { complete, ProviderFailure } from "./providers.ts";
@@ -62,14 +63,15 @@ function validLanguages(value?: LanguageChoices) {
 
 function parseTurn(body: unknown): Turn | undefined {
   if (!body || typeof body !== "object") return;
-  const { operationId, expectedRevision, text, action, retryOf, selection, languages } = body as Turn;
+  const { operationId, expectedRevision, text, action, retryOf, selection, languages, decision } = body as Turn;
   if (typeof operationId !== "string" || !/^[\w-]{1,64}$/.test(operationId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
       typeof text !== "string" || !text.trim() || text.length > 2000) return;
-  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages"].includes(key))) return;
+  if (Object.keys(body).some(key => !["operationId", "expectedRevision", "action", "text", "retryOf", "selection", "languages", "decision"].includes(key))) return;
   if (languages !== undefined && !validLanguages(languages)) return;
   if (selection !== undefined && !isSelection(selection)) return;
-  const fields = { operationId, expectedRevision, text, selection, languages };
+  if (decision !== undefined && typeof decision !== "string") return;
+  const fields = { operationId, expectedRevision, text, selection, languages, decision };
   if (action === "answer" && retryOf === undefined) return { ...fields, action };
   if (action === "retry" && typeof retryOf === "string" && /^[\w-]{1,64}$/.test(retryOf)) {
     return { ...fields, action, retryOf };
@@ -96,14 +98,14 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
   const invalid = { status: 400, data: { error: "invalid" } };
   if (!turn.selection) {
     const choices = turn.languages ?? chat.languages;
-    if (chat.vacancy && choices && !Object.hasOwn(simulatorLanguages, choices.interview)) {
+    if (chat.vacancy && choices && !supportsSimulation(choices, true)) {
       return { status: 400, data: { error: "unsupportedLanguage" } };
     }
     return providerKey === undefined ? undefined : invalid;
   }
   if (!isProviderKey(providerKey)) return invalid;
   const prompt = [session.preferences.instructions, turn.text, turn.selection.model,
-    JSON.stringify(chat.vacancy ?? {}), ...chat.messages.map(message => message.text)];
+    JSON.stringify(chat.vacancy ?? {}), chat.letter?.text ?? "", ...chat.messages.map(message => message.text)];
   if (prompt.some(value => value.includes(providerKey) || /[a-f0-9]{96}/i.test(value))) return invalid;
   if (!await hasConsent(session, turn.selection.provider)) {
     return { status: 403, data: { error: "consentRequired" } };
@@ -112,6 +114,11 @@ async function validateProvider(session: Session, chat: Chat, turn: Turn, provid
 
 async function canStart(chatId: string, chat: Chat, turn: Turn, now: number) {
   if (chat.revision !== turn.expectedRevision || chat.messages.length >= 40) return false;
+  if (chat.decision && chat.decision.kind !== "question") {
+    const options = decisions[chat.decision.kind];
+    if (!turn.decision || !Object.hasOwn(options, turn.decision) ||
+      options[turn.decision as keyof typeof options] !== turn.text) return false;
+  } else if (turn.decision) return false;
   if (turn.action === "answer") return !chat.active;
   if (!chat.active || chat.active !== turn.retryOf || chat.messages.at(-1)?.text !== turn.text) return false;
   const previous = await readOperation(chatId, chat.active);
@@ -156,7 +163,7 @@ export async function createChat(session: Session, body: unknown) {
   return { status: 201, data: summary(id, chat) };
 }
 
-export async function restoreChat(chatId: string) {
+async function loadChat(chatId: string) {
   const result = await db.send(new TransactGetItemsCommand({
     TransactItems: [{ Get: { TableName, Key: key("chat#" + chatId) } }],
   }));
@@ -164,10 +171,36 @@ export async function restoreChat(chatId: string) {
   if (!snapshot) return missing;
   const chat: Chat = JSON.parse(snapshot);
   if (chat.expires <= Date.now()) return { status: 410, data: { error: "expired" } };
+  return { chat };
+}
+
+export async function restoreChat(chatId: string) {
+  const result = await loadChat(chatId);
+  if (!("chat" in result)) return result;
+  const { chat } = result;
   const latest = chat.latest ?? chat.active;
   if (!latest) return { status: 200, data: chat };
   const operation = await readOperation(chatId, latest);
   return replay(chat, operation, undefined, chatId);
+}
+
+export async function editLetter(session: Session, chatId: string, body: unknown) {
+  const edit = body as { expectedRevision: number; text: string };
+  if (!edit || !Number.isSafeInteger(edit.expectedRevision) || !validText(edit.text, letterLimit) ||
+    Object.keys(edit).length !== 2) return { status: 400, data: { error: "invalid" } };
+  const result = await loadChat(chatId);
+  if (!("chat" in result)) return result;
+  const { chat } = result;
+  if (!chat.letter || chat.revision !== edit.expectedRevision) return conflict;
+  const operation = chat.active && await readOperation(chatId, chat.active);
+  if (operation && !terminal(operation)) return conflict;
+  const updated = {
+    ...chat, letter: { ...chat.letter, text: edit.text }, revision: chat.revision + 1, expires: Date.now() + 86400000,
+  };
+  await db.send(new TransactWriteItemsCommand({ TransactItems: [
+    { ConditionCheck: session.access }, putChat(chatId, updated, chat.revision),
+  ] }));
+  return operation ? replay(updated, operation, undefined, chatId) : { status: 200, data: updated };
 }
 
 function putChat(chatId: string, chat: Chat, revision?: number) {
@@ -230,8 +263,9 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
     op.events = next.events;
   }
 
+  const next = structuredClone(chat);
   const generate = (messages: Message[]) => {
-    if (chat.vacancy && profile) return interview(chat, turn, profile, session.preferences.instructions, emit, providerKey);
+    if (chat.vacancy && profile) return respond(next, turn, profile, session.preferences.instructions, emit, providerKey);
     if (!turn.selection) return simulate(messages, emit);
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
@@ -241,11 +275,16 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
   let failure: Update | undefined;
   try {
     const output = await graph.invoke({ messages: chat.messages }, { configurable: { generate }, recursionLimit: 3 });
-    chat.messages = output.messages;
+    next.messages = output.messages;
+    chat = next;
   } catch (error) {
     failure = error instanceof ProviderFailure ? { type: "error", failure: error.failure } : uncertain;
   }
-  if (turn.selection) addUsage(chat, op.events.find(event => event.type === "usage") ?? { type: "usage" });
+  if (turn.selection) {
+    const usage = op.events.filter(event => event.type === "usage");
+    if (!usage.length) addUsage(chat, { type: "usage" });
+    for (const event of usage) addUsage(chat, event);
+  }
   if (!failure) {
     delete chat.active;
     chat.revision++;
