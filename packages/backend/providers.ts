@@ -253,13 +253,12 @@ async function prepare(system: string, messages: Message[], context: Context, em
   return { messages, budget, input };
 }
 
-export async function complete(selection: Selection, key: string, messages: Message[], system: string, emit: Emit,
-  context: Context = {}) {
+async function openStream(selection: Selection, key: string, messages: Message[], system: string, emit: Emit,
+  context: Context) {
   const prepared = context.cvAnalysis ? { messages, budget: 8192, input: 0 } : await prepare(system, messages, context, emit);
   const { path, body } = generation(selection, prepared.messages, system, prepared.budget);
-  let response;
   try {
-    response = await request(selection.provider, key, path, body);
+    return await request(selection.provider, key, path, body);
   } catch (error) {
     await emit({ type: "usage", usage: {} });
     if (error instanceof ProviderFailure && error.failure === "context" && !context.cvAnalysis) {
@@ -267,6 +266,11 @@ export async function complete(selection: Selection, key: string, messages: Mess
     }
     throw error;
   }
+}
+
+export async function complete(selection: Selection, key: string, messages: Message[], system: string, emit: Emit,
+  context: Context = {}) {
+  const response = await openStream(selection, key, messages, system, emit, context);
   let text = "";
   let finish: string | undefined;
   let ended = false;
