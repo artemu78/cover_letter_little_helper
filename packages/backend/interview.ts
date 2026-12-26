@@ -20,11 +20,15 @@ export const negative = (text: string) =>
   /^(нет опыта|не работала?|no experience|нет|no)[.!]?$/i.test(text) ||
   /\b(?:never worked|no experience|haven't used|have not worked|never used|don't know)\b|не работал|нет опыта|не умею|не использовал/i.test(text);
 
+function topic(text: string) {
+  const value = normalize(text);
+  let end = value.length;
+  while (end > 0 && "?!.".includes(value[end - 1])) end--;
+  return value.slice(0, end).replace(/^(?:опыт (?:работы )?с |experience with |знание |knowledge of )/i, "");
+}
+
 export function sameRequirement(first?: string, second?: string) {
-  if (!first || !second) return false;
-  const topic = (text: string) => normalize(text).replace(/[?!.]+$/, "")
-    .replace(/^(?:опыт (?:работы )?с |experience with |знание |knowledge of )/i, "");
-  return topic(first) === topic(second);
+  return !!first && !!second && topic(first) === topic(second);
 }
 
 function due(fact: Profile["facts"][number]) {
@@ -64,6 +68,13 @@ export function decodeReply(raw: string, key: string) {
   return reply;
 }
 
+function validateRequirement(requirement: string, state: Interview, profile: Profile) {
+  const invalid = new ProviderFailure("incomplete");
+  if ([...state.skipped, ...state.answered].some(value => normalize(value) === normalize(requirement))) throw invalid;
+  if (requirement !== state.current && profile.facts.some(fact => fact.negative && known(fact, requirement))) throw invalid;
+  if (disclosesFact(requirement, profile)) throw invalid;
+}
+
 function parseReply(reply: object, state: Interview, profile: Profile, unresolved: boolean): Reply | undefined {
   const invalid = new ProviderFailure("incomplete");
   const { requirement, question, assumption, resolved, done } = reply as Partial<Reply> & {
@@ -75,9 +86,7 @@ function parseReply(reply: object, state: Interview, profile: Profile, unresolve
   const fields = Object.keys(reply).length - Number(advancing);
   if (done === true && fields === 1) return;
   if (!validText(requirement, 300) || fields !== 2) throw invalid;
-  if ([...state.skipped, ...state.answered].some(value => normalize(value) === normalize(requirement))) throw invalid;
-  if (requirement !== state.current && profile.facts.some(fact => fact.negative && known(fact, requirement))) throw invalid;
-  if (disclosesFact(requirement, profile)) throw invalid;
+  validateRequirement(requirement, state, profile);
   if (singleQuestion(question, 1000) && !disclosesFact(question, profile)) return { requirement, question };
   if (singleQuestion(assumption, 500) && !disclosesFact(assumption, profile)) return { requirement, assumption };
   throw invalid;
@@ -159,6 +168,24 @@ function recordEvidence(state: Interview, previous: Interview | undefined, answe
   }
 }
 
+function missedReconfirmation(chat: Chat, state: Interview, profile: Profile, english: boolean) {
+  const overdue = profile.facts.filter(due);
+  if (!overdue.length) return;
+  const covered = [...state.answered, ...state.skipped];
+  const missed = requirements(chat).find(line => line && line !== state.current &&
+    !covered.some(topic => sameRequirement(line, topic)) && !disclosesFact(line, profile) &&
+    overdue.some(fact => sameRequirement(fact.requirement, line)));
+  if (missed) return questionFor(missed, english);
+}
+
+function recordAnswer(chat: Chat, answer: string, at: number, unresolved: boolean) {
+  const previous = chat.interview;
+  if (!previous?.current || unresolved || answer === "Пропустить" || answer === "Начать интервью") return;
+  if (previous.assumption && /^(да|yes)[.!]?$/i.test(answer)) return;
+  chat.answers ??= [];
+  chat.answers.push({ index: chat.messages.length - 1, at, requirement: previous.current, negative: negative(answer) });
+}
+
 export async function interview(chat: Chat, turn: Turn, profile: Profile, instructions: string, emit: Emit, at: number, key?: string) {
   const previous = chat.interview;
   const answer = turn.text.trim();
@@ -179,12 +206,7 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
       if (event.type === "usage") await emit(event);
     });
     reply = parseReply(decodeReply(raw, key!), state, profile, unresolved);
-    if (!reply) {
-      const missed = requirements(chat).find(line => line && line !== state.current &&
-        ![...state.answered, ...state.skipped].some(topic => sameRequirement(line, topic)) &&
-        !disclosesFact(line, profile) && profile.facts.some(fact => due(fact) && sameRequirement(fact.requirement, line)));
-      if (missed) reply = questionFor(missed, english);
-    }
+    reply ??= missedReconfirmation(chat, state, profile, english);
   } else if (declined && state.current) {
     reply = { requirement: state.current, question: english
       ? "What result can you confirm for this work?"
@@ -194,11 +216,7 @@ export async function interview(chat: Chat, turn: Turn, profile: Profile, instru
   }
   if (state.current && state.current !== reply?.requirement) state.answered.push(state.current);
   recordEvidence(state, previous, answer, unresolved);
-  if (previous?.current && !unresolved && answer !== "Пропустить" && answer !== "Начать интервью" &&
-      !(previous.assumption && /^(да|yes)[.!]?$/i.test(answer))) {
-    chat.answers ??= [];
-    chat.answers.push({ index: chat.messages.length - 1, at, requirement: previous.current, negative: negative(answer) });
-  }
+  recordAnswer(chat, answer, at, unresolved);
   state.current = reply?.requirement;
   state.assumption = reply?.assumption;
   const text = reply?.question ?? reply?.assumption;

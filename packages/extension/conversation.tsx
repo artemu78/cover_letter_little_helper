@@ -302,6 +302,11 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
     }
   }
 
+  function declineLabel(linked?: boolean, conflict?: boolean) {
+    if (linked) return "Закрыть уточнение";
+    return conflict ? "Оставить прежний" : "Не сохранять";
+  }
+
   function learning() {
     if (!status || status.active || failed) return null;
     return <>
@@ -322,7 +327,7 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
             {conflict ? "Заменить факт" : "Сохранить факт"}
           </button>}
           <button type="button" disabled={busy} onClick={() => void decide("decline", fact.id)}>
-            {linked ? "Закрыть уточнение" : conflict ? "Оставить прежний" : "Не сохранять"}
+            {declineLabel(linked, conflict)}
           </button>
         </div>
       </div>)}

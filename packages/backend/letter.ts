@@ -52,7 +52,7 @@ function names(value: string) {
 function topics(value: string) {
   const words = value.toLowerCase().match(/[\p{L}\d-]+/gu) ?? [];
   return words.filter(word => word.length >= 5 &&
-    !/^(?:worked|built|created|developed|implemented|project|experience|reports|работал[а]?|проект|создал[а]?|разработал[а]?)$/.test(word));
+    !/^(?:worked|built|created|developed|implemented|project|experience|reports|работала?|проект|создала?|разработала?)$/.test(word));
 }
 
 function variants(name: string) {
@@ -218,18 +218,20 @@ function accept(chat: Chat, reply: Reply, data: Evidence, operationId: string) {
   return chat.letter.text;
 }
 
-export async function respond(chat: Chat, turn: Turn, profile: Profile, preferences: Preferences, emit: Emit, lease: number, at: number, key?: string) {
+export async function respond(chat: Chat, turn: Turn, profile: Profile, preferences: Preferences, emit: Emit,
+  timing: { lease: number; answeredAt: number }, key?: string) {
+  const { lease, answeredAt } = timing;
   const { instructions, version } = preferences;
   chat.languages = turn.languages ?? chat.languages ?? { interview: "auto", letter: "auto" };
   chat.interview ??= { skipped: [], answered: [] };
   if (!chat.decision && !chat.letter && turn.text.trim() !== generateNow) {
-    const result = await interview(chat, turn, profile, instructions, emit, at, key);
+    const result = await interview(chat, turn, profile, instructions, emit, answeredAt, key);
     chat.interview = result.state;
     if (result.text) return result.text;
   }
   if (chat.decision?.kind === "question" && turn.text.trim() !== generateNow) {
     chat.answers ??= [];
-    chat.answers.push({ index: chat.messages.length - 1, at, negative: negative(turn.text.trim()) });
+    chat.answers.push({ index: chat.messages.length - 1, at: answeredAt, negative: negative(turn.text.trim()) });
   }
   applyDecision(chat, turn, version);
   delete chat.interview.current;

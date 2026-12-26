@@ -19,7 +19,7 @@ function simulate(text: string, answer: Answer): Fact["kind"] | undefined {
   if (answer.negative) return "skill";
   if (damaging(text) || sensitive.test(text)) return "achievement";
   if (isAchievement(text)) return "achievement";
-  if (/^(?:я )?(?:работал[а]?|использовал[а]?|владею|знаю|умею)\s|^I (?:used|worked with|know)\s/i.test(text) ||
+  if (/^(?:я )?(?:работала?|использовала?|владею|знаю|умею)\s|^I (?:used|worked with|know)\s/i.test(text) ||
       normalize(text) === normalize(answer.requirement ?? "")) return "skill";
 }
 
@@ -115,29 +115,33 @@ function match(facts: Fact[], item: Candidate) {
     sameRequirement(old.requirement ?? old.value, fact.requirement));
 }
 
+function applyCandidate(chat: Chat, profile: Profile, item: Candidate) {
+  const { fact, target } = item;
+  const old = match(profile.facts, item);
+  const same = !!old && sameFact(old, fact);
+  const conflict = !!old && !same && (!target || JSON.stringify(old) !== JSON.stringify(target) || item.conflict);
+  const linked = !!old && !same && profile.stories.some(story => story.factIds.includes(old.id));
+  const reconfirm = same && fact.negative && (old.answeredAt ?? 0) < fact.answeredAt!;
+  if (conflict || linked || (fact.sensitive && !item.approved && (!same || reconfirm))) {
+    chat.reviews ??= [];
+    chat.reviews.push({ ...item, target: old, conflict: conflict || linked, linked });
+    return false;
+  }
+  const id = old?.id ?? fact.id;
+  chat.links ??= [];
+  chat.links.push({ answer: item.answer, factId: id, value: fact.value });
+  if (same && !reconfirm) return false;
+  const next = { ...fact, id, roleId: old?.roleId, disclosure: fact.sensitive ? fact.disclosure : old?.disclosure ?? fact.disclosure };
+  if (old) profile.facts[profile.facts.indexOf(old)] = next;
+  else profile.facts.push(next);
+  return true;
+}
+
 export function merge(chat: Chat, profile: Profile, candidates: Candidate[]) {
-  const facts = [...profile.facts];
+  const updated = { ...profile, facts: [...profile.facts], version: profile.version + 1 };
   let changed = false;
   for (const item of candidates) {
-    const { fact, target } = item;
-    const old = match(facts, item);
-    const same = !!old && sameFact(old, fact);
-    const conflict = !!old && !same && (!target || JSON.stringify(old) !== JSON.stringify(target) || item.conflict);
-    const linked = !!old && !same && profile.stories.some(story => story.factIds.includes(old.id));
-    const reconfirm = same && fact.negative && (old.answeredAt ?? 0) < fact.answeredAt!;
-    if (conflict || linked || (fact.sensitive && !item.approved && (!same || reconfirm))) {
-      chat.reviews ??= [];
-      chat.reviews.push({ ...item, target: old, conflict: conflict || linked, linked });
-      continue;
-    }
-    const id = old?.id ?? fact.id;
-    chat.links ??= [];
-    chat.links.push({ answer: item.answer, factId: id, value: fact.value });
-    if (same && !reconfirm) continue;
-    const next = { ...fact, id, roleId: old?.roleId, disclosure: fact.sensitive ? fact.disclosure : old?.disclosure ?? fact.disclosure };
-    if (old) facts[facts.indexOf(old)] = next;
-    else facts.push(next);
-    changed = true;
+    if (applyCandidate(chat, updated, item)) changed = true;
   }
-  if (changed) return { ...profile, facts, version: profile.version + 1 };
+  if (changed) return updated;
 }

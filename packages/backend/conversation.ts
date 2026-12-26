@@ -302,7 +302,10 @@ async function runOperation(session: Session, chatId: string, chat: Chat, op: Op
 
   const next = structuredClone(chat);
   const generate = (messages: Message[]) => {
-    if (chat.vacancy && profile) return respond(next, turn, profile, session.preferences, emit, op.lease, op.answeredAt!, providerKey);
+    if (chat.vacancy && profile) {
+      const timing = { lease: op.lease, answeredAt: op.answeredAt! };
+      return respond(next, turn, profile, session.preferences, emit, timing, providerKey);
+    }
     if (!turn.selection) return simulate(messages, emit);
     const instructions = JSON.stringify({
       instructions: session.preferences.instructions, facts: profile!.facts, stories: profile!.stories,
