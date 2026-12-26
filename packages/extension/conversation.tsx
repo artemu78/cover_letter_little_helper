@@ -20,6 +20,11 @@ function completionMessage(event: Event) {
   return "Не удалось подтвердить завершение запроса.";
 }
 
+function declineLabel(linked?: boolean, conflict?: boolean) {
+  if (linked) return "Закрыть уточнение";
+  return conflict ? "Оставить прежний" : "Не сохранять";
+}
+
 interface Draft {
   text: string;
   operationId?: string;
@@ -300,11 +305,6 @@ export function Conversation({ id, token, chat, tab, onActivity, onExpired, simu
       running.current = false;
       setBusy(false);
     }
-  }
-
-  function declineLabel(linked?: boolean, conflict?: boolean) {
-    if (linked) return "Закрыть уточнение";
-    return conflict ? "Оставить прежний" : "Не сохранять";
   }
 
   function learning() {
